@@ -1,0 +1,60 @@
+name: Python 3.14.11 official Sigstore verification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/python-31411-sigstore.yml'
+
+permissions: {}
+concurrency:
+  group: python-31411-sigstore
+  cancel-in-progress: false
+
+jobs:
+  verify-source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Install pinned official Cosign verifier
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: 'v3.1.5'
+          use-sudo: 'false'
+      - name: Verify the official CPython release and signer
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Official release SHA256 and signer policy:
+          # https://www.python.org/downloads/release/python-31411/
+          # https://www.python.org/downloads/metadata/sigstore/
+          # Cosign binary digest from immutable official installer commit above.
+          printf '%s  %s\n' 912502def4baf810eaf36b210a4f51e1da214f9f6d664e2a9a2154cfc67ee0d6 "$(command -v cosign)" | sha256sum --check
+          cosign version
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          base=https://www.python.org/ftp/python/3.14.11
+          artifact=Python-3.14.11.tar.xz
+          bundle="$artifact.sigstore"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 120 -o "$artifact" "$base/$artifact"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 -o "$bundle" "$base/$bundle"
+          printf '%s  %s\n' 700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335 "$artifact" | sha256sum --check
+          printf '%s  %s\n' 97d30324a7a2d0890fa5a4851ffeec1f4bd40a4d7eeba388e18255ce012bdaa8 "$bundle" | sha256sum --check
+          # Require standard (not legacy) bundle metadata before trusted verification.
+          python3 - "$bundle" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding='utf-8') as stream:
+              b = json.load(stream)
+          assert b['mediaType'] == 'application/vnd.dev.sigstore.bundle.v0.3+json'
+          assert len(b['verificationMaterial']['tlogEntries']) == 1
+          print('Pinned standard Sigstore v0.3 bundle structure present')
+          PY
+          # Default public Sigstore TUF trust, full certificate and inclusion/timestamp checks.
+          # No trust overrides, no skipping verification or disabling TLS.
+          cosign verify-blob --bundle "$bundle" \
+            --certificate-identity hugo@python.org \
+            --certificate-oidc-issuer https://github.com/login/oauth \
+            "$artifact"
+          echo 'PASS: official Python 3.14.11 release bytes and signer verified with standard Sigstore trust'
+          # Source not built, installed, executed or published by this job.
