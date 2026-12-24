@@ -58,7 +58,7 @@ jobs:
           test "$(pacman -Q systemd-ukify)" = 'systemd-ukify 263-1'
           test "$(pacman -Q mkinitcpio)" = 'mkinitcpio 42.2-1'
           test "$(pacman -Q plymouth)" = 'plymouth 26.134.222-3'
-          systemd --version | head -1
+          /usr/lib/systemd/systemd --version
           plymouth-set-default-theme bgrt
           work=$(mktemp -d)
           cat > "$work/mkinitcpio.conf" <<'CONF'
