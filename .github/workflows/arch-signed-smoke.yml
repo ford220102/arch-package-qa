@@ -60,7 +60,23 @@ jobs:
           pacman -Qii tree
           pacman -Qii tree | grep -Eq '^Validated By[[:space:]]*:[[:space:]]*.*Signature'
           tree --version
-          pacman -Qkk tree
+          # Official image intentionally excludes man pages (NoExtract policy). Preserve
+          # the exact first Qkk diagnostic; only repair the empty policy-excluded parent
+          # directory if it is the sole missing entry. Any other integrity failure stops.
+          if qkk=$(pacman -Qkk tree 2>&1); then
+            printf '%s\n' "$qkk"
+          else
+            printf '%s\n' "$qkk"
+            test "$(printf '%s\n' "$qkk" | grep -c '^warning:')" = 1
+            printf '%s\n' "$qkk" | grep -Fx 'warning: tree: /usr/share/man (No such file or directory)'
+            printf '%s\n' "$qkk" | grep -Eq '^tree: [0-9]+ total files, 1 altered file$'
+            test ! -e /usr/share/man
+            pacman-conf NoExtract | tee /tmp/arch-noextract-policy.txt
+            awk '{for(i=1;i<=NF;i++) if($i=="usr/share/man/*") found=1} END{exit !found}' /tmp/arch-noextract-policy.txt
+            pacman -Ql tree | grep -Fx 'tree /usr/share/man/'
+            install -d -m755 /usr/share/man
+            pacman -Qkk tree
+          fi
           # The test package is a tiny original public QA fixture generated here; no local input data.
           useradd --create-home --shell /bin/bash qabuilder
           work=/home/qabuilder/signed-smoke
