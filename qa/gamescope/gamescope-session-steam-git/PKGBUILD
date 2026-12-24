@@ -1,0 +1,94 @@
+# Local qualification candidate, derived from the reviewed AUR recipe (not published).
+pkgname=gamescope-session-steam-git
+_gitdir=gamescope-session-steam
+_commit=82c45fc112775e3fa927d5c326c39b21f1761cc1
+_commit_count=23
+pkgver=r23.82c45fc
+pkgrel=1.2
+pkgdesc='Steam Big Picture session based on gamescope'
+arch=('any')
+url=https://github.com/OpenGamingCollective/${_gitdir}
+license=('MIT')
+groups=()
+depends=('gamescope' 'gamescope-session-git' 'ttf-dejavu' 'python')
+# Native Steam is required to launch the default session. In this deliberately
+# non-installing staging recipe it remains explicit opt-in rather than silently
+# pulling the multilib Steam package or a platform-specific privileged manager.
+optdepends=('steam: required to launch the default native Steam session'
+            'chimera: for steam-tweaks integration'
+            'frzr: chimeraos update system')
+makedepends=('git')
+source=("${_gitdir}::git+${url}.git#commit=${_commit}"
+        'steam-desktop-switch-fallback.patch')
+sha256sums=('SKIP'
+            'a1882743d711f70d444205fb925551b9ced25d6c8d8f2c27b1f7ab9219975fea')
+
+pkgver() {
+  cd "$srcdir/$_gitdir"
+  printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd "$srcdir/$_gitdir"
+  if [[ $(git rev-parse --verify HEAD) != "$_commit" ||
+        $(git rev-list --count HEAD) != "$_commit_count" ]]; then
+    echo "Unexpected source revision or incomplete commit history" >&2
+    return 1
+  fi
+  if [[ $(git hash-object usr/share/gamescope-session-plus/sessions.d/steam) != \
+        8e04e76fadf6c5d7e8bad16f0724e4005514e32e ]]; then
+    echo "Unexpected source content for Steam compatibility patch" >&2
+    return 1
+  fi
+  git apply --check "$srcdir/steam-desktop-switch-fallback.patch" || return 1
+  git apply "$srcdir/steam-desktop-switch-fallback.patch" || return 1
+  if [[ $(git hash-object usr/share/gamescope-session-plus/sessions.d/steam) != \
+        c89c2dbb4b0055b43c2a33bb7684109d9693896f ]]; then
+    echo "Unexpected patched Steam session content" >&2
+    return 1
+  fi
+}
+
+check() {
+  cd "$srcdir/$_gitdir"
+  local f
+  for f in usr/bin/jupiter-biosupdate usr/bin/steamos-select-branch \
+           usr/bin/steamos-session-select usr/bin/steamos-update \
+           usr/bin/steamos-polkit-helpers/jupiter-biosupdate \
+           usr/bin/steamos-polkit-helpers/steamos-select-branch \
+           usr/bin/steamos-polkit-helpers/steamos-update \
+           usr/share/gamescope-session-plus/sessions.d/steam; do
+    bash -n "$f" || return 1
+  done
+  python3 -c 'from pathlib import Path; compile(Path("usr/bin/steam-http-loader").read_bytes(), "usr/bin/steam-http-loader", "exec")'
+}
+
+package() {
+  cd "$srcdir/$_gitdir"
+  # Generic Arch candidate: the distro-specific policy grants unauthenticated
+  # root execution of three wrappers. Preserve upstream sources, but do not
+  # include those four files in this default payload. Integration must be a
+  # separately reviewed opt-in, not an implied security configuration change.
+  [[ -n "$pkgdir" && -d "$pkgdir" && ! -L "$pkgdir" &&
+     "$(realpath "$pkgdir")" != / ]] || return 1
+  [[ $(git hash-object usr/share/polkit-1/actions/org.chimeraos.update.policy) = \
+     abdb5a2ec41e415635fb7f75971a34c77613096a ]] || {
+    echo "Platform authorization policy changed; review before packaging" >&2
+    return 1
+  }
+  cp -rv "$srcdir/$_gitdir/usr" "$pkgdir/usr"
+  local omitted
+  for omitted in usr/share/polkit-1/actions/org.chimeraos.update.policy \
+                 usr/bin/steamos-polkit-helpers/jupiter-biosupdate \
+                 usr/bin/steamos-polkit-helpers/steamos-select-branch \
+                 usr/bin/steamos-polkit-helpers/steamos-update; do
+    [[ -f "$pkgdir/$omitted" && ! -L "$pkgdir/$omitted" ]] || return 1
+    rm -- "$pkgdir/$omitted" || return 1
+  done
+  rmdir "$pkgdir/usr/share/polkit-1/actions" "$pkgdir/usr/share/polkit-1" \
+        "$pkgdir/usr/bin/steamos-polkit-helpers" || return 1
+  install -Dm644 "$srcdir/$_gitdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  mkdir -p "$pkgdir/usr/share/fonts/truetype/ttf-dejavu"
+  ln -s "/usr/share/fonts/TTF/DejaVuSans.ttf" \
+    "$pkgdir/usr/share/fonts/truetype/ttf-dejavu/DejaVuSans.ttf"
+}

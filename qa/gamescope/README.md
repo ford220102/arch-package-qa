@@ -1,0 +1,28 @@
+# Gamescope generic Arch packaging QA (candidate only)
+
+Public source inputs only. No user/host settings, package archives, credentials, local configuration or device details included. No redistribution of generated package binaries. Both upstream licenses are copied verbatim (MIT); source code remains at the pinned upstream repositories.
+
+| Input | Exact revision/tree | License SHA-256 |
+| --- | --- | --- |
+| [common](https://github.com/OpenGamingCollective/gamescope-session/tree/c285a78040e3cc4ec8bbd8b45d497379f664628c) | commit c285a78040e3cc4ec8bbd8b45d497379f664628c, tree 6ba127a7566d1b8d90f3358d336ae38b9be0e7c4, 393 commits | d62fc383576f96d7771cebc2ef27b6ec9f372a96534f908f9c9cc5aed5e2a0a4 |
+| [Steam](https://github.com/OpenGamingCollective/gamescope-session-steam/tree/82c45fc112775e3fa927d5c326c39b21f1761cc1) | commit 82c45fc112775e3fa927d5c326c39b21f1761cc1, tree 9d1b1fea22c5d470bac3aea5971176d1542745fa, 23 commits | 60b224211e8d9528b25a62f580c6096f7a7c6df66798606c9290c86e1bb06d29 |
+
+`SHA256SUMS` records the contents of this candidate. Git VCS sources are pinned and additionally checked with full object IDs, history counts, tree checks and fsck; the Git source `SKIP` field is not a supplier signature. The independent patch digest is checked by makepkg and exact file blob hashes are enforced before and after the patch. Prior generic package staging verified complete source Git objects, 8 and 11 exact payload entries. The standalone payload verifier was successfully run against both pre-existing source-stage trees. That staging is not a real Arch package build. No new package build has been executed yet by this candidate.
+
+## Gate and execution conditions
+
+Wait for the independent signed Arch environment smoke to PASS. Use only a free standard GitHub-hosted runner and the same Cosign-verified pinned official Arch OCI image from that smoke, with no host or private mounts, Docker socket, GPU devices, service sockets, secret credentials, public ports, elevated container privileges or modified signature policy. Extract only this public QA directory into the ephemeral container and execute `ARCH_QA_DISPOSABLE_CONTAINER=yes bash qa-container.sh` there. The script refuses obvious non-container/host environments. No package upload, release, generated artifact publication or host installation. The local package transactions occur only inside the disposable container after package metadata and exact payload validation. Each locally built archive receives a detached Ed25519 signature from a freshly generated ephemeral CI-only key. The key is imported and locally certified only in the throwaway pacman keyring; the script requires exact VALIDSIG and full trust, runs pacman-key verification, then validates pacman recorded the package as Signature. Signature policy is never weakened, standard dependency checks remain enabled, and no private key or package is published. If signing or trust verification fails, stop rather than bypass it. Use bounded runtime and resources.
+
+## Dependency and compatibility facts
+
+- [Official ttf-dejavu](https://archlinux.org/packages/extra/any/ttf-dejavu/) 2.37+18+g9b5d1b2f-8 is available in Extra; the [official file list](https://archlinux.org/packages/extra/any/ttf-dejavu/files/) includes `/usr/share/fonts/TTF/DejaVuSans.ttf`. The CI candidate installs only signed official dependencies in a standard full normal pacman transaction and validates the font file and packaged compatibility symlink in the disposable container. This is not a claim that the font exists on any physical host.
+- [Official generic Gamescope](https://archlinux.org/packages/extra/x86_64/gamescope/) exists in Extra, but [OGC's build repository](https://github.com/OpenGamingCollective/gamescope-builds) states that its sessions depend specifically on `gamescope-ogc`, whose `provides=gamescope` conflicts with official Gamescope. No approved/signed OGC provider is established here; package metadata against the generic Arch compositor does not prove runtime compatibility. Do not add a third-party repository or silently replace the compositor.
+- [Native Steam](https://archlinux.org/packages/multilib/x86_64/steam/) is official Multilib; selecting it or adding Multilib is outside this package-only candidate. Default Steam session runtime needs a native Steam command. `steamos-session-select` can close Steam when no distro hook exists but this is not proof of an actual desktop-mode switch. [OGC SteamOS Manager](https://github.com/OpenGamingCollective/steamos-manager) is separate distro integration; do not activate its privileged daemons merely to satisfy tests. Real desktop-mode provider and GPU/session compatibility remain BLOCKED.
+- The generic Steam payload excludes distro-specific Polkit action and three wrappers. Common recipe deliberately omits a capability-setting install hook. No privilege helpers, session launchers, BIOS/update commands, GPU routing or system services are executed by this QA. Candidate runtime should not be deployed without an independent provider/recovery review.
+
+## Expected status labels
+
+- PASS only for actual source identity/checksum, dependency installation/signature, makepkg build, package payload and metadata assertions that execute successfully.
+- WARN: generic compositor not equivalent to OGC provider, local package signing not a release signature, real Steam runtime not demonstrated.
+- BLOCKED: unsupported or unverified provider, real GPU/desktop switch, native Steam session or package build if any required dependency cannot be installed safely.
+- No physical host transaction, no service activation, no installation of Docker anywhere outside the standard GitHub-hosted runner's already available environment; budget zero.

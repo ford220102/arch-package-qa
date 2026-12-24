@@ -1,0 +1,49 @@
+# Local qualification candidate, derived from the reviewed AUR recipe (not published).
+pkgname=gamescope-session-git
+_gitdir=gamescope-session
+_commit=c285a78040e3cc4ec8bbd8b45d497379f664628c
+_commit_count=393
+pkgver=r393.c285a78
+pkgrel=1.2
+pkgdesc='Common gamescope session files'
+arch=('any')
+url=https://github.com/OpenGamingCollective/${_gitdir}
+license=('MIT')
+groups=()
+depends=('gamescope' 'bash' 'dbus' 'systemd' 'util-linux' 'pciutils')
+makedepends=('git')
+optdepends=('mangohud: for performance overlay'
+            'switcheroo-control: optional dual-GPU routing')
+# Deliberately omit the original .install capability-changing hook.
+# This candidate must never overwrite capabilities of /usr/bin/gamescope.
+source=("${_gitdir}::git+${url}.git#commit=${_commit}")
+# VCS objects are pinned and additionally checked in prepare(), not a signed archive.
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/$_gitdir"
+  printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd "$srcdir/$_gitdir"
+  if [[ $(git rev-parse --verify HEAD) != "$_commit" ||
+        $(git rev-list --count HEAD) != "$_commit_count" ]]; then
+    echo "Unexpected source revision or incomplete commit history" >&2
+    return 1
+  fi
+}
+
+check() {
+  cd "$srcdir/$_gitdir"
+  bash -n usr/bin/export-gpu || return 1
+  bash -n usr/bin/gamescope-session-plus || return 1
+  bash -n usr/share/gamescope-session-plus/device-quirks || return 1
+  bash -n usr/share/gamescope-session-plus/gamescope-session-plus
+}
+
+package() {
+  cd "$srcdir/$_gitdir"
+  cp -rv "$srcdir/$_gitdir/usr" "$pkgdir/usr"
+  install -Dm644 "$srcdir/$_gitdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

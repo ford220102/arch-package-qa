@@ -1,0 +1,18 @@
+--- a/usr/share/gamescope-session-plus/sessions.d/steam
++++ b/usr/share/gamescope-session-plus/sessions.d/steam
+@@ -12,7 +12,14 @@
+       tar xf "$GAMESCOPE_SESSION_STEAM_BOOTSTRAP_ARCHIVE" -C "$GAMESCOPE_SESSION_STEAM_BOOTSTRAP_DIR"
+     fi
+     # change session to desktop as fallback
+-    steamosctl switch-to-desktop-mode
++    if command -v steamosctl >/dev/null 2>&1; then
++        steamosctl switch-to-desktop-mode
++    elif command -v steamos-session-select >/dev/null 2>&1; then
++        steamos-session-select desktop
++    else
++        echo "gamescope-session-steam: no supported desktop session switch command found" >&2
++        return 127
++    fi
+ }
+ 
+ function post_gamescope_start {
