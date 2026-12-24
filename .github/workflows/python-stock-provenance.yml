@@ -1,0 +1,95 @@
+name: Arch Python 3.14.10 stock signed provenance
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/python-stock-provenance.yml'
+
+permissions: {}
+concurrency:
+  group: arch-python-stock-provenance
+  cancel-in-progress: false
+
+jobs:
+  stock-reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - name: Install official pinned cosign verifier
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: 'v3.1.5'
+          use-sudo: 'false'
+      - name: Verify pinned signed Arch-project image
+        shell: bash
+        env:
+          ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' 912502def4baf810eaf36b210a4f51e1da214f9f6d664e2a9a2154cfc67ee0d6 "$(command -v cosign)" | sha256sum --check
+          cosign verify "$ARCH_IMAGE" \
+            --certificate-identity-regexp '^https://gitlab\.archlinux\.org/archlinux/archlinux-docker//\.gitlab-ci\.yml@refs/tags/v20261220\.0\.641360$' \
+            --certificate-oidc-issuer https://gitlab.archlinux.org
+          docker pull --platform linux/amd64 "$ARCH_IMAGE"
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{.Architecture}}')" = amd64
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = '20261220.0.641360'
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = d9f7a01562208910488140c54ffe402c3e7a231e
+      - name: Verify stock package and report signed BUILDINFO binding only
+        shell: bash
+        env:
+          ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+        run: |
+          set -euo pipefail
+          # Disposable standard public runner; no host mounts, ports, credentials or uploads.
+          docker run --rm --pull=never --platform linux/amd64 \
+            --cpus=2 --memory=3g --pids-limit=512 --security-opt=no-new-privileges \
+            -e LC_ALL=C.UTF-8 -i "$ARCH_IMAGE" /usr/bin/bash -seuo pipefail <<'ARCH_QA'
+          test "$(id -u)" = 0
+          grep -E '^SigLevel' /etc/pacman.conf
+          grep -Eq '^SigLevel[[:space:]]*=[[:space:]]*Required([[:space:]]|$)' /etc/pacman.conf
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm --needed curl
+          # Refuse a changed version rather than downloading a stale substitute.
+          version=$(pacman -Si python | awk -F ':[[:space:]]*' '/^Version[[:space:]]*:/{print $2;exit}')
+          test "$version" = '3.14.10-1' || { echo "BLOCKED: official repository Python version now $version"; exit 65; }
+          work=$(mktemp -d)
+          chmod 755 "$work" # disposable public-only cache, accessible to pacman download user
+          trap 'rm -rf "$work"' EXIT
+          pacman -Sw --noconfirm --cachedir "$work" python
+          pkg="$work/python-3.14.10-1-x86_64.pkg.tar.zst"
+          test -f "$pkg" || { echo 'BLOCKED: expected stock package absent from fresh download cache'; exit 66; }
+          # The detached signature is an independent official package Archive resource.
+          # No Arch GitLab source retrieval; no candidate recipe is copied or executed.
+          sig="$pkg.sig"
+          if ! test -s "$sig"; then
+            curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 \
+              -o "$sig" https://archive.archlinux.org/packages/p/python/python-3.14.10-1-x86_64.pkg.tar.zst.sig
+          fi
+          pacman-key --verify "$sig" "$pkg"
+          # Require a fully trusted detached signature from the exact published Arch packager.
+          # https://archlinux.org/packages/core/x86_64/python/
+          # https://archlinux.org/people/developers/
+          fingerprint=E499C79F53C96A54E572FEE1C06086337C50773E
+          gpg --homedir /etc/pacman.d/gnupg --batch --status-fd 1 --verify "$sig" "$pkg" > "$work/verify.status"
+          grep -E '^\[GNUPG:\] VALIDSIG ' "$work/verify.status"
+          awk -v expected="$fingerprint" '$1=="[GNUPG:]" && $2=="VALIDSIG" && ($3==expected || $NF==expected){ok=1} END{exit !ok}' "$work/verify.status"
+          grep -Eq '^\[GNUPG:\] TRUST_(FULLY|ULTIMATE)([[:space:]]|$)' "$work/verify.status"
+          pacman -Qp "$pkg" | grep -Fx 'python 3.14.10-1'
+          bsdtar -xOf "$pkg" .PKGINFO > "$work/PKGINFO"
+          grep -Fx 'pkgname = python' "$work/PKGINFO"
+          grep -Fx 'pkgver = 3.14.10-1' "$work/PKGINFO"
+          grep -Fx 'arch = x86_64' "$work/PKGINFO"
+          bsdtar -xOf "$pkg" .BUILDINFO > "$work/BUILDINFO"
+          grep -Fx 'pkgname = python' "$work/BUILDINFO"
+          grep -Fx 'pkgver = 3.14.10-1' "$work/BUILDINFO"
+          grep -Fx 'pkgarch = x86_64' "$work/BUILDINFO"
+          grep -E '^pkgbuild_sha256sum = [0-9a-f]{64}$' "$work/BUILDINFO"
+          sha256sum "$pkg" "$sig" "$work/BUILDINFO"
+          expected=7182f0b24cecd3d23970a9da4f1ed4b815ddb36138b9ecee0372654f7b32b4ea
+          grep -Fx "pkgbuild_sha256sum = $expected" "$work/BUILDINFO" \
+            || { echo 'BLOCKED: reviewed original PKGBUILD digest does not match signed stock BUILDINFO'; exit 67; }
+          echo 'PASS stock provenance only: exact trusted signature and BUILDINFO binding'
+          echo 'NOT TESTED: source repository-specific license and candidate 3.14.11 package build/runtime'
+          ARCH_QA
