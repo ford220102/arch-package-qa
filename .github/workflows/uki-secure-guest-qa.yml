@@ -176,7 +176,13 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/uki-guest-qa"
           # Ordinary secure-boot-enabled virtual firmware, using only disposable guest certificate.
-          virt-fw-vars --input /usr/share/OVMF/OVMF_VARS_4M.fd --output vars.fd --enroll-cert test.crt --secure-boot
+          virt-fw-vars --input /usr/share/OVMF/OVMF_VARS_4M.fd --output vars-base.fd --enroll-cert test.crt --secure-boot
+          # The installed virt-fw-vars version enrolls PK/KEK but not our QA cert in db.
+          # Explicitly add the same disposable signing certificate to the virtual db.
+          # Do not disable Secure Boot, change the host firmware, or bypass signature validation.
+          owner=$(python3 -c 'import uuid; print(uuid.uuid4())')
+          virt-fw-vars --input vars-base.fd --output vars.fd --add-db "$owner" test.crt --secure-boot 2>&1 | tee vars-qa.log
+          grep -F 'add db cert test.crt' vars-qa.log
           truncate -s 256M esp.img
           mkfs.vfat esp.img
           mmd -i esp.img ::/EFI ::/EFI/BOOT
