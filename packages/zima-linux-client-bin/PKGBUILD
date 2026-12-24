@@ -1,0 +1,33 @@
+# Candidate for review only. Prebuilt release, not a source build.
+pkgname=zima-linux-client-bin
+pkgver=2.0.7
+pkgrel=1
+pkgdesc='Desktop client for ZimaOS on Linux (upstream binary)'
+arch=('x86_64')
+url='https://github.com/chicohaager/zima-linux-client'
+license=('MIT')
+depends=('c-ares' 'ffmpeg' 'gtk3' 'libevent' 'libvpx' 'libxslt'
+         'libxss' 'minizip' 'nss' 're2' 'snappy' 'libnotify'
+         'libappindicator-gtk3' 'libcap')
+makedepends=('python')
+provides=("zima-linux-client=$pkgver")
+conflicts=('zima-linux-client')
+options=('!strip' '!debug' '!lto')
+install=zima-linux-client-bin.install
+_archive="zima-linux-client-${pkgver}.pacman"
+source=("${_archive}::${url}/releases/download/v${pkgver}/${_archive}"
+        "LICENSE::https://raw.githubusercontent.com/chicohaager/zima-linux-client/v${pkgver}/LICENSE"
+        'repack.py'
+        'zima-linux-client-bin.install')
+noextract=("${_archive}")
+sha256sums=('e8fa0b93855c4fc419d1e8dad1565d2df8b9a9c10c7d034d650b48b084bb2136'
+            '50ee43661d3be912106e92012f77ad22b6fb7aea73dc0fe7d6eb4e3b64a43a30'
+            'fbda910323c19b1883d5464daa320af63e9c6a1a4b79ea05661abd73113375cf'
+            '21fdb816dab63b25be3bf6bccd3c0f279263c73231077788d5e55fe5eb94ed70')
+package() {
+    python "$srcdir/repack.py" "$srcdir/$_archive" "$pkgdir"
+    install -d -m755 -o0 -g0 "$pkgdir/usr/bin" "$pkgdir/usr/share/licenses" "$pkgdir/usr/share/licenses/$pkgname"
+    install -m644 -o0 -g0 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    ln -s '../../opt/ZimaOS Client/zima-linux-client' "$pkgdir/usr/bin/zima-linux-client"
+    chown -h 0:0 "$pkgdir/usr/bin/zima-linux-client"
+}

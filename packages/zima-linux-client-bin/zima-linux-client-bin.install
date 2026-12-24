@@ -1,0 +1,36 @@
+# Capability grant restricted to the verified upstream executable.
+# Do not install SUID bits, alter user/group membership or reload AppArmor here.
+_zima_capability() {
+    local dir binary sum found
+    binary='/opt/ZimaOS Client/resources/zerotier/x64/zerotier-one'
+    for dir in /opt '/opt/ZimaOS Client' '/opt/ZimaOS Client/resources' '/opt/ZimaOS Client/resources/zerotier' '/opt/ZimaOS Client/resources/zerotier/x64'; do
+        if [[ -L $dir || ! -d $dir ]] || [[ $(/usr/bin/stat -c '%u:%g:%a' -- "$dir") != 0:0:755 ]]; then
+            printf '%s\n' "zima-linux-client-bin: refusing capability grant: unsafe directory $dir" >&2
+            return 1
+        fi
+    done
+    if [[ -L $binary || ! -f $binary ]] || [[ $(/usr/bin/stat -c '%u:%g:%a' -- "$binary") != 0:0:755 ]]; then
+        printf '%s\n' 'zima-linux-client-bin: refusing capability grant: unexpected binary metadata' >&2
+        return 1
+    fi
+    sum=$(/usr/bin/sha256sum -- "$binary") || return 1
+    if [[ ${sum%% *} != 1a50ca5e606a1ddf468220bdd0328e73788e5663d729cf346c244cbf8c7aea01 ]]; then
+        printf '%s\n' 'zima-linux-client-bin: refusing capability grant: payload checksum mismatch' >&2
+        return 1
+    fi
+    if ! /usr/bin/setcap cap_net_admin,cap_net_raw,cap_net_bind_service+eip "$binary"; then
+        printf '%s\n' 'zima-linux-client-bin: capability grant failed; Remote ID may not work' >&2
+        return 1
+    fi
+    found=$(LC_ALL=C /usr/bin/getcap "$binary") || return 1
+    if [[ $found != "$binary cap_net_bind_service,cap_net_admin,cap_net_raw=eip" ]]; then
+        printf '%s\n' 'zima-linux-client-bin: unexpected capability readback; Remote ID may not work' >&2
+        return 1
+    fi
+}
+post_install() {
+    _zima_capability
+}
+post_upgrade() {
+    _zima_capability
+}

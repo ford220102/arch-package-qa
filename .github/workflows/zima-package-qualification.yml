@@ -1,0 +1,86 @@
+name: Zima 2.0.7 signed Arch package qualification
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/zima-package-qualification.yml"
+
+permissions: {}
+concurrency:
+  group: zima-package-qa
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Install pinned cosign verifier
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+      - name: Verify pinned Arch-project image
+        shell: bash
+        env:
+          ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+        run: |
+          set -euo pipefail
+          cosign verify "$ARCH_IMAGE" \
+            --certificate-identity-regexp '^https://gitlab\.archlinux\.org/archlinux/archlinux-docker//\.gitlab-ci\.yml@refs/tags/v20261220\.0\.641360$' \
+            --certificate-oidc-issuer https://gitlab.archlinux.org
+          docker pull --platform linux/amd64 "$ARCH_IMAGE"
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{.Architecture}}')" = amd64
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = '20261220.0.641360'
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = d9f7a01562208910488140c54ffe402c3e7a231e
+      - name: Build and verify without installation
+        shell: bash
+        env:
+          ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+        run: |
+          set -euo pipefail
+          # Fetch only this public QA repository at the immutable dispatch revision.
+          # No tokens or user files. No vendor package/artifact upload.
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          git init -q "$work/repo"
+          git -C "$work/repo" fetch --no-tags --depth=1 https://github.com/ford220102/arch-package-qa.git "$GITHUB_SHA"
+          test "$(git -C "$work/repo" rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git -C "$work/repo" checkout -q --detach FETCH_HEAD
+          src="$work/repo/packages/zima-linux-client-bin"
+          for f in PKGBUILD repack.py zima-linux-client-bin.install verify_package.py; do
+            test -f "$src/$f" && test ! -L "$src/$f"
+          done
+          tar -cf "$work/source.tar" -C "$src" PKGBUILD repack.py zima-linux-client-bin.install verify_package.py
+          script=$(cat <<'ARCH_QA'
+          test "$(id -u)" = 0
+          useradd --create-home --shell /bin/bash qabuilder
+          work=/home/qabuilder/zima
+          install -d -o qabuilder -g qabuilder -m755 "$work"
+          tar --extract --file=- --directory="$work" --no-same-owner
+          chown qabuilder:qabuilder "$work/"*
+          # Never relax signature verification or install a user-built package.
+          grep -Eq '^SigLevel[[:space:]]*=[[:space:]]*Required([[:space:]]|$)' /etc/pacman.conf
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm --needed base-devel python zstd c-ares ffmpeg gtk3 libevent libvpx libxslt libxss minizip nss re2 snappy libnotify libappindicator-gtk3 libcap
+          pacman -T c-ares ffmpeg gtk3 libevent libvpx libxslt libxss minizip nss re2 snappy libnotify libappindicator-gtk3 libcap
+          runuser -u qabuilder -- env HOME=/home/qabuilder LC_ALL=C.UTF-8 SOURCE_DATE_EPOCH=1793198837 bash -seuo pipefail <<'NONROOT'
+          test "$(id -u)" != 0
+          cd /home/qabuilder/zima
+          makepkg --verifysource --noconfirm
+          makepkg --cleanbuild --clean --noconfirm
+          shopt -s nullglob
+          pkgs=(zima-linux-client-bin-2.0.7-1-x86_64.pkg.tar.zst)
+          test "${#pkgs[@]}" = 1
+          pacman -Qp "${pkgs[0]}"
+          python verify_package.py zima-linux-client-2.0.7.pacman "${pkgs[0]}"
+          # Build artifact never leaves runner, not installed or uploaded.
+          NONROOT
+          test -z "$(pacman -Qq zima-linux-client-bin 2>/dev/null || true)"
+          test -z "$(pacman -Qq zima-linux-client 2>/dev/null || true)"
+          echo 'PASS: signed dependencies, nonroot makepkg and package validation; not installed'
+          ARCH_QA
+          )
+          docker run --rm --pull=never --platform linux/amd64 \
+            --cpus=2 --memory=3g --pids-limit=512 --security-opt=no-new-privileges \
+            -e LC_ALL=C.UTF-8 -i "$ARCH_IMAGE" /usr/bin/bash -euo pipefail -c "$script" < "$work/source.tar"
