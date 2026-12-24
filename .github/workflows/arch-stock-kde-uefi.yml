@@ -1,4 +1,4 @@
-name: Stock Arch KDE UEFI guest QA
+name: Stock Arch KDE UEFI greeter diagnostic QA
 on:
   workflow_dispatch:
   push:
@@ -7,7 +7,7 @@ on:
       - ".github/workflows/arch-stock-kde-uefi.yml"
 permissions: {}
 concurrency:
-  group: stock-arch-kde-uefi
+  group: stock-arch-kde-uefi-greeter-diagnostic
   cancel-in-progress: false
 jobs:
   stock-guest:
@@ -45,15 +45,23 @@ jobs:
           work="$(mktemp -d "${RUNNER_TEMP}/stock-kde-XXXXXXXX")"
           build="stock-kde-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           qpid=""
+          xpid=""
+          vpid=""
           cleanup() {
+            if [[ -n "$vpid" ]]; then kill -INT "$vpid" 2>/dev/null || true; wait "$vpid" 2>/dev/null || true; fi
             if [[ -n "$qpid" ]]; then kill "$qpid" 2>/dev/null || true; wait "$qpid" 2>/dev/null || true; fi
+            if [[ -n "$xpid" ]]; then kill "$xpid" 2>/dev/null || true; wait "$xpid" 2>/dev/null || true; fi
             docker rm "$build" >/dev/null 2>&1 || true
+            # Preserve generic guest diagnostics even if recording/observation fails.
+            if test -f "$work/serial.log"; then cat "$work/serial.log" || true; fi
+            if test -f "$work/qemu.log"; then cat "$work/qemu.log" || true; fi
+            if test -f "$work/xvfb.log"; then cat "$work/xvfb.log" || true; fi
             # This directory was created by this job, contains only guest data.
             rm -rf -- "$work"
           }
           trap cleanup EXIT
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf gdisk dosfstools mtools ffmpeg
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-gui ovmf gdisk dosfstools mtools ffmpeg xvfb xauth x11-utils
           command -v qemu-system-x86_64
           export CAPTURE_DIR="$RUNNER_TEMP/stock-kde-uefi-captures"
           mkdir -m700 "$CAPTURE_DIR"
@@ -83,11 +91,19 @@ jobs:
           if systemctl --root=/ is-enabled --quiet sshd.service 2>/dev/null; then exit 1; fi
           test -x /usr/bin/startplasma-wayland
           test -s /usr/share/wayland-sessions/plasma.desktop
+          # Actual official Plasma Desktop package contains the stock Breeze login theme.
+          test -s /usr/share/sddm/themes/breeze/Main.qml
+          test -s /usr/share/sddm/themes/breeze/theme.conf
+          pacman -Qo /usr/share/sddm/themes/breeze/Main.qml /usr/share/sddm/themes/breeze/theme.conf
+          install -d /etc/sddm.conf.d
+          printf '%s\n' '[Theme]' 'Current=breeze' > /etc/sddm.conf.d/10-stock-qa-theme.conf
+          # No changes to PAM, root access, user authentication or autologin.
+
           systemctl --root=/ enable sddm.service
           systemctl --root=/ set-default graphical.target
           # Stock distro theme and explicit virtual-hardware modules, no custom assets.
           plymouth-set-default-theme -l
-          test -d /usr/share/plymouth/themes/spinner
+          test -s /usr/share/plymouth/themes/spinner/spinner.plymouth
           plymouth-set-default-theme spinner
           cat > /etc/mkinitcpio.conf.d/99-stock-guest.conf <<'INIT'
           MODULES=(virtio_pci virtio_blk virtio_gpu)
@@ -100,16 +116,69 @@ jobs:
           test -s /boot/initramfs-linux.img
           lsinitcpio /boot/initramfs-linux.img | grep -E 'plymouthd|plymouth' > /tmp/plymouth-initramfs-files.txt
           test -s /tmp/plymouth-initramfs-files.txt
+          grep -F spinner /tmp/plymouth-initramfs-files.txt
           cat /tmp/plymouth-initramfs-files.txt
-          # Report actual guest status through an isolated serial device; not a login.
+          # Report only generic stock guest graphics status through an isolated serial device.
+          # The first run ended just after Xorg started; wait 90 seconds before classifying.
+          install -d /usr/local/libexec
+          cat > /usr/local/libexec/stock-qa-observe <<'OBSERVE'
+          #!/bin/bash
+          set -eu
+          export LC_ALL=C SYSTEMD_COLORS=0
+          test -d /sys/firmware/efi
+          echo STOCK_UEFI_BOOT_CONFIRMED
+          systemctl is-active sddm.service
+          echo STOCK_SDDM_ACTIVE
+          echo STOCK_POST_SDDM_90S_BEGIN
+          sleep 90
+          echo STOCK_POST_SDDM_90S_END
+          echo '--- SDDM process status ---'
+          systemctl show sddm.service -p ActiveState -p SubState -p MainPID -p NRestarts
+          echo '--- Active virtual terminal and graphics devices ---'
+          cat /sys/class/tty/tty0/active || true
+          for status in /sys/class/drm/card*-*/status; do
+            if test -f "$status"; then printf '%s ' "$status"; cat "$status"; fi
+          done
+          ls -l /dev/dri || true
+          echo '--- Display process names only (no command environment or credentials) ---'
+          ps -eo pid,user,comm | grep -Ei 'sddm|Xorg|kwin|plasmashell|plymouth' || true
+          loginctl list-sessions --no-legend || true
+          while read -r sid _; do
+            test -n "$sid" || continue
+            loginctl show-session "$sid" -p Class -p Type -p State -p Active -p VTNr -p Name || true
+          done < <(loginctl list-sessions --no-legend)
+          echo '--- Plymouth, SDDM and display-manager journal ---'
+          journalctl -b --no-pager -u plymouth-start.service -u plymouth-quit.service -u sddm.service -n 180
+          echo '--- Kernel graphics diagnostics ---'
+          journalctl -b -k --no-pager | grep -Ei 'drm|virtio.*gpu|fbcon|simpledrm' | tail -100 || true
+          echo '--- Xorg/KWin journal and stock Xorg logs ---'
+          journalctl -b --no-pager _COMM=Xorg -n 100 || true
+          journalctl -b --no-pager _COMM=kwin_wayland -n 100 || true
+          for log in /var/log/Xorg.*.log /var/lib/sddm/.local/share/xorg/Xorg.*.log; do
+            if test -f "$log"; then printf '%s\n' "$log"; tail -100 "$log"; fi
+          done
+          # Greeter process and SDDM readiness message are a necessary but insufficient visual gate.
+          greeter_journal="$(journalctl -b --no-pager -u sddm.service)"
+          if systemctl is-active --quiet sddm.service \
+            && ps -u sddm -o comm= | grep -Eq '^sddm-greeter' \
+            && grep -Fq 'Greeter session started successfully' <<<"$greeter_journal"; then
+            echo STOCK_GREETER_PROCESS_AND_JOURNAL_READY
+          else
+            echo STOCK_GREETER_READINESS_FAIL
+          fi
+          echo STOCK_OBSERVATION_END
+          OBSERVE
+          chmod 0755 /usr/local/libexec/stock-qa-observe
+          bash -n /usr/local/libexec/stock-qa-observe
           cat > /etc/systemd/system/stock-guest-observe.service <<'UNIT'
           [Unit]
           Description=Observe stock guest display services
           After=display-manager.service
           Wants=display-manager.service
           [Service]
+          TimeoutStartSec=180
           Type=oneshot
-          ExecStart=/bin/sh -ec 'test -d /sys/firmware/efi; echo STOCK_UEFI_BOOT_CONFIRMED; systemctl is-active sddm.service; echo STOCK_SDDM_ACTIVE; journalctl -b --no-pager -u plymouth-start.service -u plymouth-quit.service -u sddm.service; echo STOCK_OBSERVATION_END'
+          ExecStart=/usr/local/libexec/stock-qa-observe
           StandardOutput=tty
           StandardError=tty
           TTYPath=/dev/ttyS0
@@ -144,7 +213,7 @@ jobs:
           mcopy -i "$work/esp-fat.img" "$work/kernel" ::/vmlinuz-linux
           mcopy -i "$work/esp-fat.img" "$work/initramfs" ::/initramfs-linux.img
           printf '%s\n' 'default stock.conf' 'timeout 1' >"$work/loader.conf"
-          printf '%s\n' 'title Stock Arch KDE QA' 'linux /vmlinuz-linux' 'initrd /initramfs-linux.img' 'options root=LABEL=STOCKQA rw console=ttyS0 console=tty0 quiet splash' >"$work/stock.conf"
+          printf '%s\n' 'title Stock Arch KDE QA' 'linux /vmlinuz-linux' 'initrd /initramfs-linux.img' 'options root=LABEL=STOCKQA rw console=tty0 quiet splash' >"$work/stock.conf"
           mcopy -i "$work/esp-fat.img" "$work/loader.conf" ::/loader/loader.conf
           mcopy -i "$work/esp-fat.img" "$work/stock.conf" ::/loader/entries/stock.conf
           fsck.fat -n "$work/esp-fat.img"
@@ -177,9 +246,31 @@ jobs:
           test -f "$work/stock.img" && test ! -L "$work/stock.img"
           docker rm "$build"
           test "$(df -Pk "$work" | awk 'END{print $4}')" -ge 3145728
+          # Dedicated virtual X server, protected by a new ephemeral cookie; no host display.
+          export DISPLAY=:99.0 XAUTHORITY="$work/xauth" SDL_VIDEODRIVER=x11
+          test ! -e /tmp/.X99-lock && test ! -S /tmp/.X11-unix/X99
+          touch "$XAUTHORITY"
+          xauth -f "$XAUTHORITY" add :99 MIT-MAGIC-COOKIE-1 "$(mcookie)"
+          Xvfb :99 -screen 0 1280x720x24 -nolisten tcp -auth "$XAUTHORITY" >"$work/xvfb.log" 2>&1 &
+          xpid=$!
+          for attempt in $(seq 1 50); do
+            if xdpyinfo >/dev/null 2>&1; then break; fi
+            sleep 0.2
+          done
+          xdpyinfo >/dev/null
+          qemu-system-x86_64 -display help
+          # Actual capture input is 15 fps. Preserve timestamps; no output rate or frame interpolation.
+          ffmpeg -hide_banner -nostdin -loglevel warning -y -f x11grab -draw_mouse 0 \
+            -framerate 15 -video_size 1280x720 -i "$DISPLAY" -an \
+            -fps_mode passthrough -c:v libx264 -preset ultrafast -crf 28 -threads 2 \
+            -pix_fmt yuv420p -t 480 "$CAPTURE_DIR/continuous-boot.mp4" >"$work/ffmpeg.log" 2>&1 &
+          vpid=$!
+          sleep 1
+          kill -0 "$vpid"
+          kill -0 "$xpid"
           # Stock OVMF UEFI boot. No production NVRAM or Secure Boot keys.
           qemu-system-x86_64 -machine q35,accel=tcg -cpu max -smp 2 -m 4096 \
-            -nodefaults -display none -device virtio-vga \
+            -nodefaults -display sdl,full-screen=on -device virtio-vga \
             -device virtio-rng-pci -nic none -monitor none -no-reboot \
             -serial "file:$work/serial.log" -qmp "unix:$work/qmp.sock,server=on,wait=off" \
             -drive "if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd" \
@@ -195,7 +286,7 @@ jobs:
           import hashlib, json, os, pathlib, socket, subprocess, time
           work = pathlib.Path(os.environ["WORK"])
           cap = pathlib.Path(os.environ["CAPTURE_DIR"])
-          deadline = time.monotonic() + 360
+          deadline = time.monotonic() + 480
           started = time.monotonic()
           for _ in range(120):
               if (work / "qmp.sock").exists():
@@ -228,6 +319,7 @@ jobs:
           samples = []
           index = 0
           observed = None
+          final_fractions = []
           while time.monotonic() < deadline:
               frame = work / "frame.ppm"
               frame.unlink(missing_ok=True)
@@ -236,6 +328,18 @@ jobs:
               if not data.startswith(b"P6\n"):
                   raise RuntimeError("invalid real framebuffer capture")
               h = hashlib.sha256(data).hexdigest()
+              # QEMU P6 data has dimensions and maxval; inspect the actual RGB payload.
+              import re
+              header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+(255)\s", data)
+              if not header:
+                  raise RuntimeError("unsupported PPM header")
+              width, height = (int(header.group(i)) for i in (1, 2))
+              pixels = memoryview(data)[header.end():]
+              if len(pixels) != width*height*3:
+                  raise RuntimeError("invalid RGB payload size")
+              sample = range(0, len(pixels), 3*17)
+              non_dark = sum(max(pixels[i:i+3]) > 24 for i in sample) / len(sample)
+              final_fractions.append(round(non_dark, 4))
               # Actual frames from QEMU; normalize dimensions for sampled playback.
               image = cap / f"frame-{index:04d}.png"
               subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(frame),
@@ -246,10 +350,11 @@ jobs:
                   samples.append(h)
               with (cap / "capture-timing.jsonl").open("a") as out:
                   out.write(json.dumps({"index": index, "elapsed_s": round(time.monotonic()-started, 3),
-                                        "framebuffer_sha256": h}) + "\n")
+                                        "framebuffer_sha256": h, "width": width, "height": height,
+                                        "sampled_non_dark_rgb_fraction": round(non_dark, 4)}) + "\n")
               index += 1
               serial = work / "serial.log"
-              # SDDM marker is a process check, not a desktop login; give greeter time to render.
+              # Guest marker follows the full 90-second wait and late journal/process checks.
               if serial.exists() and b"STOCK_OBSERVATION_END" in serial.read_bytes():
                   if not observed:
                       observed = time.monotonic()
@@ -257,10 +362,37 @@ jobs:
                       break
               time.sleep(2)
           print("REAL_FRAMEBUFFER_DISTINCT_TRANSITIONS", len(samples))
+          print("LAST_5_SAMPLED_NON_DARK_RGB_FRACTIONS", final_fractions[-5:])
+          print("Brightness describes pixels only; it is not visual greeter recognition.")
           stream.close()
           sock.close()
           PY
-          # These are sampled playback, not realtime video; actual capture time is recorded.
+          # Finalize the actual capture (SIGINT is expected and MP4 must independently decode).
+          if kill -0 "$vpid" 2>/dev/null; then kill -INT "$vpid"; fi
+          capture_rc=0
+          wait "$vpid" || capture_rc=$?
+          vpid=""
+          cat "$work/ffmpeg.log"
+          test "$capture_rc" -eq 0 || test "$capture_rc" -eq 255
+          test -s "$CAPTURE_DIR/continuous-boot.mp4"
+          ffprobe -v error -select_streams v:0 -count_frames \
+            -show_entries stream=codec_name,width,height,avg_frame_rate,nb_read_frames,duration \
+            -of json "$CAPTURE_DIR/continuous-boot.mp4" | tee "$CAPTURE_DIR/continuous-ffprobe.json"
+          video_status=0
+          python3 - <<'VIDEO' || video_status=$?
+          import json, os, pathlib
+          from fractions import Fraction
+          p=pathlib.Path(os.environ["CAPTURE_DIR"])
+          video=json.loads((p/"continuous-ffprobe.json").read_text())["streams"][0]
+          fps=float(Fraction(video["avg_frame_rate"]))
+          duration=float(video["duration"])
+          frames=int(video["nb_read_frames"])
+          assert video["width"]==1280 and video["height"]==720
+          print("REAL_X11GRAB", frames, "frames", round(duration,3), "seconds", round(fps,3), "average fps")
+          # Do not claim 15 fps if capture did not sustain near requested 15 fps.
+          assert 14.5 <= fps <= 15.5 and duration >= 90 and frames >= 1305
+          VIDEO
+          # These are separately labeled sampled playback, not realtime video; actual capture time is recorded.
           ffmpeg -v error -y -framerate 1/2 -i "$CAPTURE_DIR/frame-%04d.png" -r 15 -c:v libx264 -pix_fmt yuv420p "$CAPTURE_DIR/sampled-boot.mp4"
           ffmpeg -v error -y -framerate 1/2 -i "$CAPTURE_DIR/frame-%04d.png" -vf scale=480:-1 "$CAPTURE_DIR/sampled-boot.gif"
           python3 - <<'INFO'
@@ -271,21 +403,25 @@ jobs:
           # Only stock synthetic guest imagery and timing metadata are retained.
           assert all(x.stat().st_size < 8*1024*1024 for x in frames)
           print("REAL_STOCK_FRAME_COUNT", len(frames))
-          (p/"README.txt").write_text("Stock synthetic Arch guest only. Frames captured from real QEMU framebuffer; normalized size 960x540. MP4/GIF show sampled framebuffer images approximately 2 seconds apart; precise capture timing is in JSONL. Not high-frame-rate real-time capture. Actual timing in capture-timing.jsonl. UEFI boot requires guest serial confirmation; SDDM process active does not mean KDE login. No credentials entered. Secure Boot, actual KDE login, NVIDIA, Aurora and physical boot are NOT TESTED.\n")
+          (p/"README.txt").write_text("Stock synthetic Arch guest only. Frames captured from real QEMU framebuffer; normalized size 960x540. continuous-boot.mp4 is real 1280x720 Xvfb/x11grab capture at requested 15 fps, preserved timestamps, not upsampled; actual ffprobe metadata included. MP4/GIF show sampled framebuffer images approximately 2 seconds apart; precise capture timing is in JSONL. Not high-frame-rate real-time capture. Actual timing in capture-timing.jsonl. UEFI boot requires guest serial confirmation; SDDM process/greeter readiness after 90 seconds does not mean KDE login. Sampled non-dark RGB fraction is diagnostic only. No credentials entered. Secure Boot, actual KDE login, NVIDIA, Aurora and physical boot are NOT TESTED.\n")
           INFO
           cat "$work/serial.log"
           cat "$work/qemu.log"
           grep -F STOCK_UEFI_BOOT_CONFIRMED "$work/serial.log"
           grep -F STOCK_SDDM_ACTIVE "$work/serial.log"
+          grep -F STOCK_POST_SDDM_90S_BEGIN "$work/serial.log"
+          grep -F STOCK_POST_SDDM_90S_END "$work/serial.log"
           grep -F STOCK_OBSERVATION_END "$work/serial.log"
-          echo "Guest SDDM process active; graphical visual correctness, Plymouth visibility and authenticated login require separate inspection."
+          grep -F STOCK_GREETER_PROCESS_AND_JOURNAL_READY "$work/serial.log"
+          test "$video_status" -eq 0
+          echo "Greeter process and late SDDM readiness journal confirmed; graphical visual correctness and Plymouth visibility require screenshot review. No credentials entered."
           echo "UEFI boot guest marker PASS. NOT TESTED: Secure Boot, actual KDE login, NVIDIA, physical hardware, Aurora."
 
       - name: Upload stock guest screenshots only
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: stock-arch-kde-uefi-framebuffer
+          name: stock-arch-kde-uefi-greeter-diagnostic
           path: ${{ runner.temp }}/stock-kde-uefi-captures/
           if-no-files-found: warn
           retention-days: 1
