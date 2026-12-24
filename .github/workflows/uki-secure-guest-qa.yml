@@ -117,6 +117,11 @@ jobs:
           : > "$root/etc/machine-id"
           printf 'qa-guest\n' > "$root/etc/hostname"
           printf 'LABEL=qa-root / ext4 defaults 0 1\n' > "$root/etc/fstab"
+          # Locked synthetic account only inside guest root, no real user or credentials.
+          useradd --root "$root" --uid 1000 --create-home --shell /usr/bin/bash qa-user
+          test "$(grep '^qa-user:' "$root/etc/passwd" | cut -d: -f3)" = 1000
+          ln -s /run "$root/var/run"
+          ln -s /run/lock "$root/var/lock"
           install -d "$root/etc/systemd/system/multi-user.target.wants" "$root/usr/local/lib"
           cat > "$root/etc/systemd/system/qa-boot-report.service" <<'UNIT'
           [Unit]
@@ -151,8 +156,22 @@ jobs:
           test "$(systemctl show -p Result --value systemd-pcrproduct.service)" = success
           test "$(systemctl show -p ExecMainStatus --value systemd-pcrproduct.service)" = 0
           test -n "$(systemctl show -p ExecMainStartTimestamp --value systemd-pcrproduct.service)"
+          journalctl -b --no-pager -u systemd-tpm2-setup-early.service | grep -F '4 NvPCRs initialized.'
+          journalctl -b --no-pager -u systemd-pcrproduct.service | grep -F "Extended NvPCR index 'hardware'"
           echo 'QA_HARDWARE_MEASUREMENT_SERVICE_PASS'
-          echo 'QA_LOGIN_MEASUREMENT_NOT_TESTED'
+          echo 'QA_DBUS_DIAGNOSTIC'
+          systemctl show dbus.service -p ActiveState -p Result --no-pager
+          journalctl -b --no-pager -u dbus.service | tail -25
+          getent passwd 1000
+          # Exercise the genuine stock measurement unit against the synthetic user record.
+          systemctl start systemd-pcrlogin@1000.service
+          journalctl -b --no-pager -u systemd-pcrlogin@1000.service | tail -30
+          journalctl -b --no-pager -u systemd-pcrlogin@1000.service | grep -F "Extended NvPCR index 'login'"
+          systemctl show systemd-pcrlogin@1000.service -p ActiveState -p Result -p ExecMainStatus -p ExecMainStartTimestamp --no-pager
+          test "$(systemctl show -p Result --value systemd-pcrlogin@1000.service)" = success
+          test "$(systemctl show -p ExecMainStatus --value systemd-pcrlogin@1000.service)" = 0
+          test -n "$(systemctl show -p ExecMainStartTimestamp --value systemd-pcrlogin@1000.service)"
+          echo 'QA_LOGIN_MEASUREMENT_SERVICE_PASS'
           GUEST
           chmod 755 "$root/usr/local/lib/qa-boot-report.sh"
           chmod 644 "$root/etc/systemd/system/qa-boot-report.service"
@@ -200,10 +219,14 @@ jobs:
             -chardev socket,id=chrtpm,path="$PWD/tpm.sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0 \
             -device virtio-vga -display none -nic none -serial file:guest.log -monitor none -no-reboot || rc=$?
           cat guest.log
+          # Serial terminals use CRLF. Preserve raw log, normalize line endings only for exact marker checks.
+          tr -d '\r' < guest.log > guest-lines.log
+          printf 'QEMU_EXIT=%s\n' "${rc:-0}"
           test "${rc:-0}" = 0
-          grep -Fx 'QA_GUEST_START' guest.log
-          grep -Fx 'QA_SECURE_BOOT_AND_TPM_PRESENT' guest.log
-          grep -Fx 'QA_HARDWARE_MEASUREMENT_SERVICE_PASS' guest.log
-          grep -Fx 'QA_GUEST_EXIT=0' guest.log
-          echo 'PASS: actual isolated guest boot, secure boot and hardware measurement service.'
-          echo 'NOT TESTED: login measurement, actual physical hardware, Aurora rendering during boot.'
+          grep -Fx 'QA_GUEST_START' guest-lines.log
+          grep -Fx 'QA_SECURE_BOOT_AND_TPM_PRESENT' guest-lines.log
+          grep -Fx 'QA_HARDWARE_MEASUREMENT_SERVICE_PASS' guest-lines.log
+          grep -Fx 'QA_LOGIN_MEASUREMENT_SERVICE_PASS' guest-lines.log
+          grep -Fx 'QA_GUEST_EXIT=0' guest-lines.log
+          echo 'PASS: actual isolated guest boot, secure boot and hardware/login measurement services.'
+          echo 'NOT TESTED: interactive login path, actual physical hardware, Aurora rendering during boot.'
