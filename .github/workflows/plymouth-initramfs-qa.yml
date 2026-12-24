@@ -1,0 +1,93 @@
+name: Plymouth signed package and synthetic initramfs QA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/plymouth-initramfs-qa.yml'
+
+# Public standard hosted runner, no repository/secret access and no checkout.
+permissions: {}
+concurrency:
+  group: plymouth-initramfs-qa
+  cancel-in-progress: false
+
+jobs:
+  plymouth-initramfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Install official pinned cosign verifier
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4, cosign 3.1.5
+      - name: Verify pinned Arch-project image signature and digest
+        shell: bash
+        env:
+          ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+        run: |
+          set -euo pipefail
+          cosign version
+          cosign verify "$ARCH_IMAGE" \
+            --certificate-identity-regexp '^https://gitlab\.archlinux\.org/archlinux/archlinux-docker//\.gitlab-ci\.yml@refs/tags/v20261220\.0\.641360$' \
+            --certificate-oidc-issuer https://gitlab.archlinux.org
+          docker pull --platform linux/amd64 "$ARCH_IMAGE"
+          docker image inspect "$ARCH_IMAGE" --format '{{json .RepoDigests}} {{.Architecture}} {{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}'
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{.Architecture}}')" = amd64
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = '20261220.0.641360'
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = d9f7a01562208910488140c54ffe402c3e7a231e
+      - name: Verify native package and assemble synthetic initramfs
+        shell: bash
+        env:
+          ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+        run: |
+          set -euo pipefail
+          # Everything below is inside an ephemeral official public Arch container.
+          # No host volumes, hardware access, private inputs, credentials, or port forwards.
+          docker run --rm --pull=never --platform linux/amd64 \
+            --cpus=2 --memory=5g --pids-limit=512 --security-opt=no-new-privileges \
+            -e LC_ALL=C.UTF-8 -i "$ARCH_IMAGE" /usr/bin/bash -seuo pipefail <<'ARCH_QA'
+          test "$(id -u)" = 0
+          grep -Eq '^SigLevel[[:space:]]*=[[:space:]]*Required([[:space:]]|$)' /etc/pacman.conf
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm linux mkinitcpio plymouth
+          pacman -Q linux mkinitcpio plymouth systemd
+          for pkg in linux mkinitcpio plymouth; do
+            pacman -Qii "$pkg" | grep -Eq '^Validated By[[:space:]]*:[[:space:]]*.*Signature'
+          done
+          test "$(pacman -Q plymouth)" = 'plymouth 26.134.222-3'
+          pacman -T plymouth mkinitcpio linux
+          test -x /usr/bin/plymouth
+          test -x /usr/bin/plymouthd
+          test -f /usr/lib/initcpio/install/plymouth
+          plymouth-set-default-theme --list
+          plymouth-set-default-theme bgrt
+          test "$(plymouth-set-default-theme)" = bgrt
+          test -f /usr/share/plymouth/themes/bgrt/bgrt.plymouth
+          # Test a generic synthetic configuration, never the physical host's config.
+          cat > /tmp/plymouth-qa.conf <<'CONF'
+          MODULES=()
+          BINARIES=()
+          FILES=()
+          HOOKS=(base systemd modconf kms keyboard sd-vconsole plymouth block filesystems fsck)
+          COMPRESSION="zstd"
+          CONF
+          mapfile -t kvers < <(for p in /usr/lib/modules/*/pkgbase; do
+            if test "$(cat "$p")" = linux; then basename "$(dirname "$p")"; fi
+          done)
+          test "${#kvers[@]}" = 1
+          mkinitcpio -c /tmp/plymouth-qa.conf -k "${kvers[0]}" -g /tmp/plymouth-qa.img
+          test -s /tmp/plymouth-qa.img
+          lsinitcpio -l /tmp/plymouth-qa.img > /tmp/plymouth-qa.contents
+          for pattern in '(^|/)usr/bin/plymouthd$' '(^|/)usr/bin/plymouth$' '(^|/)usr/lib/systemd/system/plymouth-start.service$' '(^|/)usr/share/plymouth/themes/bgrt/bgrt.plymouth$'; do
+            grep -E "$pattern" /tmp/plymouth-qa.contents
+          done
+          sha256sum /tmp/plymouth-qa.img
+          echo 'PASS: signed stock Plymouth with BGRT theme in synthetic initramfs'
+          echo 'NOT TESTED: actual VM boot, physical NVIDIA display, EFI, Secure Boot, TPM, or custom Aurora theme.'
+          ARCH_QA
+      - name: Report qualification scope
+        shell: bash
+        run: |
+          echo 'Signed official stock Plymouth package and synthetic initramfs contents qualified.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Actual rendered boot, physical GPU, Secure Boot, TPM and custom Aurora theme: NOT TESTED.' >> "$GITHUB_STEP_SUMMARY"
