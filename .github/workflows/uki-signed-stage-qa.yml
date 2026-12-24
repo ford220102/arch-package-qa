@@ -1,0 +1,107 @@
+name: Coherent systemd 263 signed synthetic UKI stage (no boot)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/uki-signed-stage-qa.yml'
+
+# Public standard hosted runner, no repository/secret access and no checkout.
+permissions: {}
+concurrency:
+  group: uki-signed-stage-qa
+  cancel-in-progress: false
+
+jobs:
+  uki-stage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Install official pinned cosign verifier
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4, cosign 3.1.5
+      - name: Verify pinned Arch-project image signature and digest
+        shell: bash
+        env:
+          ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+        run: |
+          set -euo pipefail
+          cosign version
+          cosign verify "$ARCH_IMAGE" \
+            --certificate-identity-regexp '^https://gitlab\.archlinux\.org/archlinux/archlinux-docker//\.gitlab-ci\.yml@refs/tags/v20261220\.0\.641360$' \
+            --certificate-oidc-issuer https://gitlab.archlinux.org
+          docker pull --platform linux/amd64 "$ARCH_IMAGE"
+          docker image inspect "$ARCH_IMAGE" --format '{{json .RepoDigests}} {{.Architecture}} {{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}'
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{.Architecture}}')" = amd64
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = '20261220.0.641360'
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = d9f7a01562208910488140c54ffe402c3e7a231e
+      - name: Build signed coherent stock UKI and inspect components
+        shell: bash
+        env:
+          ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+        run: |
+          set -euo pipefail
+          # Ephemeral test image only. No host files, devices, firmware, TPM or keys.
+          docker run --rm --pull=never --platform linux/amd64 \
+            --cpus=2 --memory=5g --pids-limit=512 --security-opt=no-new-privileges \
+            -e LC_ALL=C.UTF-8 -i "$ARCH_IMAGE" /usr/bin/bash -seuo pipefail <<'ARCH_QA'
+          umask 077
+          grep -Eq '^SigLevel[[:space:]]*=[[:space:]]*Required([[:space:]]|$)' /etc/pacman.conf
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm linux mkinitcpio plymouth systemd-ukify sbsigntools openssl binutils tpm2-tools
+          pacman -Q linux mkinitcpio plymouth systemd systemd-libs systemd-sysvcompat systemd-ukify
+          for pkg in linux mkinitcpio plymouth systemd systemd-libs systemd-sysvcompat systemd-ukify sbsigntools; do
+            pacman -Qii "$pkg" | grep -Eq '^Validated By[[:space:]]*:[[:space:]]*.*Signature'
+          done
+          test "$(pacman -Q systemd)" = 'systemd 263-1'
+          test "$(pacman -Q systemd-ukify)" = 'systemd-ukify 263-1'
+          test "$(pacman -Q mkinitcpio)" = 'mkinitcpio 42.2-1'
+          test "$(pacman -Q plymouth)" = 'plymouth 26.134.222-3'
+          systemd --version | head -1
+          plymouth-set-default-theme bgrt
+          work=$(mktemp -d)
+          cat > "$work/mkinitcpio.conf" <<'CONF'
+          MODULES=()
+          BINARIES=()
+          FILES=()
+          HOOKS=(base systemd modconf kms keyboard sd-vconsole plymouth block filesystems fsck)
+          COMPRESSION="zstd"
+          CONF
+          mapfile -t kvers < <(for p in /usr/lib/modules/*/pkgbase; do
+            if test "$(cat "$p")" = linux; then basename "$(dirname "$p")"; fi
+          done)
+          test "${#kvers[@]}" = 1
+          kver="${kvers[0]}"
+          mkinitcpio -c "$work/mkinitcpio.conf" -k "$kver" -g "$work/initramfs.img"
+          lsinitcpio -l "$work/initramfs.img" > "$work/initramfs.list"
+          for entry in usr/lib/systemd/systemd usr/lib/systemd/system/systemd-tpm2-setup-early.service usr/bin/plymouthd usr/share/plymouth/themes/bgrt/bgrt.plymouth; do
+            grep -Fx "$entry" "$work/initramfs.list"
+          done
+          mkdir "$work/unpacked"
+          (cd "$work/unpacked" && lsinitcpio -x "$work/initramfs.img")
+          sha256sum /usr/lib/systemd/systemd "$work/unpacked/usr/lib/systemd/systemd"
+          cmp /usr/lib/systemd/systemd "$work/unpacked/usr/lib/systemd/systemd"
+          # Disposable self-signed QA certificate to validate signing tooling.
+          # Not a real boot trust anchor, no enrollment, no key output or upload.
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Disposable synthetic UKI QA/' \
+            -keyout "$work/test.key" -out "$work/test.crt" >/dev/null 2>&1
+          test "$(stat -c '%a' "$work/test.key")" = 600
+          ukify build --linux="/usr/lib/modules/$kver/vmlinuz" --initrd="$work/initramfs.img" \
+            --cmdline='quiet splash' --uname="$kver" \
+            --secureboot-private-key="$work/test.key" --secureboot-certificate="$work/test.crt" \
+            --signtool=sbsign --output="$work/synthetic.signed.efi"
+          test -s "$work/synthetic.signed.efi"
+          sbverify --cert "$work/test.crt" "$work/synthetic.signed.efi"
+          objdump -h "$work/synthetic.signed.efi" > "$work/sections.txt"
+          for section in .linux .initrd .cmdline .uname .osrel; do
+            awk -v s="$section" '$2==s {found=1} END{exit !found}' "$work/sections.txt"
+          done
+          sha256sum "$work/synthetic.signed.efi"
+          echo 'PASS: signed coherent stock systemd 263 synthetic UKI; early TPM unit and Plymouth present.'
+          echo 'NOT TESTED: firmware actual boot, Secure Boot trust/enrollment, TPM/NvPCR runtime, production NVIDIA or custom Aurora.'
+          ARCH_QA
+      - name: Qualification scope
+        shell: bash
+        run: |
+          echo 'Static signature and coherent initramfs contents only; no boot, no virtual or physical TPM updates.' >> "$GITHUB_STEP_SUMMARY"
