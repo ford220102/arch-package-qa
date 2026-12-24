@@ -1,0 +1,291 @@
+name: Stock Arch KDE UEFI guest QA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/arch-stock-kde-uefi.yml"
+permissions: {}
+concurrency:
+  group: stock-arch-kde-uefi
+  cancel-in-progress: false
+jobs:
+  stock-guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+    steps:
+      - name: Verify runner capacity
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "${RUNNER_TEMP}"
+          free -h
+          test "$(df -Pk "${RUNNER_TEMP}" | awk 'END{print $4}')" -ge 11534336
+          test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 6291456
+          command -v docker
+      - name: Install pinned cosign verifier
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+      - name: Verify official Arch image
+        shell: bash
+        run: |
+          set -euo pipefail
+          cosign verify "$ARCH_IMAGE" \
+            --certificate-identity-regexp '^https://gitlab\.archlinux\.org/archlinux/archlinux-docker//\.gitlab-ci\.yml@refs/tags/v20261220\.0\.641360$' \
+            --certificate-oidc-issuer https://gitlab.archlinux.org
+          docker pull --platform linux/amd64 "$ARCH_IMAGE"
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{.Architecture}}')" = amd64
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = d9f7a01562208910488140c54ffe402c3e7a231e
+      - name: Prepare disposable stock guest and boot without host access
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d "${RUNNER_TEMP}/stock-kde-XXXXXXXX")"
+          build="stock-kde-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          qpid=""
+          cleanup() {
+            if [[ -n "$qpid" ]]; then kill "$qpid" 2>/dev/null || true; wait "$qpid" 2>/dev/null || true; fi
+            docker rm "$build" >/dev/null 2>&1 || true
+            # This directory was created by this job, contains only guest data.
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf gdisk dosfstools mtools ffmpeg
+          command -v qemu-system-x86_64
+          export CAPTURE_DIR="$RUNNER_TEMP/stock-kde-uefi-captures"
+          mkdir -m700 "$CAPTURE_DIR"
+          test -s /usr/share/OVMF/OVMF_CODE_4M.fd
+          test -s /usr/share/OVMF/OVMF_VARS_4M.fd
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/vars.fd"
+          sha256sum /usr/share/OVMF/OVMF_CODE_4M.fd "$work/vars.fd"
+          qemu-system-x86_64 --version
+          test "$(df -Pk "$work" | awk 'END{print $4}')" -ge 10485760
+          cat >"$work/build.sh" <<'GUEST'
+          set -euo pipefail
+          export LC_ALL=C.UTF-8
+          pacman-conf SigLevel | tee /tmp/signature-policy.txt
+          grep -q Required /tmp/signature-policy.txt
+          if grep -Eq 'Never|TrustAll' /tmp/signature-policy.txt; then exit 1; fi
+          pacman -Syu --noconfirm --needed archlinux-keyring
+          pacman -Syu --noconfirm --needed base linux mkinitcpio systemd plymouth sddm plasma-desktop plasma-workspace kwin wayland mesa xorg-server xorg-server-xwayland konsole
+          pacman -Q linux plymouth sddm plasma-desktop plasma-workspace kwin
+          pacman -Qk linux plymouth sddm plasma-desktop plasma-workspace kwin
+          # Never auto-login. Normal ephemeral non-administrative account; password not printed.
+          useradd -m -s /bin/bash qa-user
+          { printf 'qa-user:'; openssl rand -hex 32; } | chpasswd
+          passwd -l root
+          passwd -S qa-user
+          test "$(id -u qa-user)" -ne 0
+          if id -nG qa-user | grep -qw wheel; then exit 1; fi
+          if systemctl --root=/ is-enabled --quiet sshd.service 2>/dev/null; then exit 1; fi
+          test -x /usr/bin/startplasma-wayland
+          test -s /usr/share/wayland-sessions/plasma.desktop
+          systemctl --root=/ enable sddm.service
+          systemctl --root=/ set-default graphical.target
+          # Stock distro theme and explicit virtual-hardware modules, no custom assets.
+          plymouth-set-default-theme -l
+          test -d /usr/share/plymouth/themes/spinner
+          plymouth-set-default-theme spinner
+          cat > /etc/mkinitcpio.conf.d/99-stock-guest.conf <<'INIT'
+          MODULES=(virtio_pci virtio_blk virtio_gpu)
+          HOOKS=(base systemd modconf kms keyboard sd-vconsole plymouth block filesystems fsck)
+          INIT
+          # Cross-guest build cannot autodetect guest hardware in the container.
+          mkinitcpio -P
+          test -s /usr/lib/systemd/boot/efi/systemd-bootx64.efi
+          test -s /boot/vmlinuz-linux
+          test -s /boot/initramfs-linux.img
+          lsinitcpio /boot/initramfs-linux.img | grep -E 'plymouthd|plymouth' > /tmp/plymouth-initramfs-files.txt
+          test -s /tmp/plymouth-initramfs-files.txt
+          cat /tmp/plymouth-initramfs-files.txt
+          # Report actual guest status through an isolated serial device; not a login.
+          cat > /etc/systemd/system/stock-guest-observe.service <<'UNIT'
+          [Unit]
+          Description=Observe stock guest display services
+          After=display-manager.service
+          Wants=display-manager.service
+          [Service]
+          Type=oneshot
+          ExecStart=/bin/sh -ec 'test -d /sys/firmware/efi; echo STOCK_UEFI_BOOT_CONFIRMED; systemctl is-active sddm.service; echo STOCK_SDDM_ACTIVE; journalctl -b --no-pager -u plymouth-start.service -u plymouth-quit.service -u sddm.service; echo STOCK_OBSERVATION_END'
+          StandardOutput=tty
+          StandardError=tty
+          TTYPath=/dev/ttyS0
+          [Install]
+          WantedBy=graphical.target
+          UNIT
+          systemctl --root=/ enable stock-guest-observe.service
+          # Avoid baked-in container machine-id; systemd creates a guest identity.
+          truncate -s 0 /etc/machine-id
+          pacman -Scc --noconfirm
+          du -sh /usr /boot
+          GUEST
+          docker create -i --name "$build" --pull=never --platform linux/amd64 \
+            --cpus=3 --memory=6g --pids-limit=1024 --security-opt=no-new-privileges \
+            "$ARCH_IMAGE" /bin/bash -seuo pipefail >/dev/null
+          docker start -ai "$build" < "$work/build.sh"
+          test "$(docker inspect "$build" --format '{{.State.ExitCode}}')" = 0
+          docker cp "$build:/boot/vmlinuz-linux" "$work/kernel"
+          docker cp "$build:/boot/initramfs-linux.img" "$work/initramfs"
+          docker cp "$build:/usr/lib/systemd/boot/efi/systemd-bootx64.efi" "$work/bootx64.efi"
+          # Create a distinct disposable GPT disk with an EFI System Partition.
+          # Every tool receives a newly created regular file in this job's temp directory.
+          truncate -s 520M "$work/esp-disk.img"
+          truncate -s 512M "$work/esp-fat.img"
+          test -f "$work/esp-disk.img" && test ! -L "$work/esp-disk.img"
+          test -f "$work/esp-fat.img" && test ! -L "$work/esp-fat.img"
+          sgdisk --clear --new=1:2048:+512M --typecode=1:ef00 "$work/esp-disk.img"
+          sgdisk --verify "$work/esp-disk.img"
+          mkfs.vfat -F 32 -n STOCKESP "$work/esp-fat.img"
+          mmd -i "$work/esp-fat.img" ::/EFI ::/EFI/BOOT ::/loader ::/loader/entries
+          mcopy -i "$work/esp-fat.img" "$work/bootx64.efi" ::/EFI/BOOT/BOOTX64.EFI
+          mcopy -i "$work/esp-fat.img" "$work/kernel" ::/vmlinuz-linux
+          mcopy -i "$work/esp-fat.img" "$work/initramfs" ::/initramfs-linux.img
+          printf '%s\n' 'default stock.conf' 'timeout 1' >"$work/loader.conf"
+          printf '%s\n' 'title Stock Arch KDE QA' 'linux /vmlinuz-linux' 'initrd /initramfs-linux.img' 'options root=LABEL=STOCKQA rw console=ttyS0 console=tty0 quiet splash' >"$work/stock.conf"
+          mcopy -i "$work/esp-fat.img" "$work/loader.conf" ::/loader/loader.conf
+          mcopy -i "$work/esp-fat.img" "$work/stock.conf" ::/loader/entries/stock.conf
+          fsck.fat -n "$work/esp-fat.img"
+          mdir -i "$work/esp-fat.img" ::/EFI/BOOT
+          mdir -i "$work/esp-fat.img" ::/loader/entries
+          dd if="$work/esp-fat.img" of="$work/esp-disk.img" bs=512 seek=2048 conv=notrunc status=none
+          sgdisk --verify "$work/esp-disk.img"
+          rm -- "$work/esp-fat.img" "$work/kernel" "$work/initramfs" "$work/bootx64.efi"
+
+          # The packer only reads a tar stream and writes one disposable image.
+          # No privileged container, host device, host mount, or external key.
+          test "$(df -Pk "$work" | awk 'END{print $4}')" -ge 7340032
+          docker export "$build" | docker run --rm -i --pull=never --platform linux/amd64 \
+            --cpus=2 --memory=2g --pids-limit=512 --security-opt=no-new-privileges \
+            "$ARCH_IMAGE" /bin/bash -seuo pipefail -c '
+              export LC_ALL=C.UTF-8
+              pacman-conf SigLevel | tee /tmp/signature-policy.txt >&2
+              grep -q Required /tmp/signature-policy.txt
+              if grep -Eq "Never|TrustAll" /tmp/signature-policy.txt; then exit 1; fi
+              pacman -Syu --noconfirm --needed archlinux-keyring e2fsprogs libarchive gzip </dev/null >&2
+              mkdir /tmp/mkfixture
+              printf "test" >/tmp/mkfixture/content
+              tar -C /tmp/mkfixture -cf - . | mke2fs -t ext4 -F -d - /tmp/probe.img 32M >&2
+              rm -f /tmp/probe.img
+              mke2fs -t ext4 -F -L STOCKQA -d - /tmp/stock.img 6G >&2
+              e2fsck -fn /tmp/stock.img >&2
+              gzip -1c /tmp/stock.img
+            ' | gzip -dc | dd of="$work/stock.img" bs=1M conv=sparse status=none
+          test "$(stat -c %s "$work/stock.img")" = 6442450944
+          test -f "$work/stock.img" && test ! -L "$work/stock.img"
+          docker rm "$build"
+          test "$(df -Pk "$work" | awk 'END{print $4}')" -ge 3145728
+          # Stock OVMF UEFI boot. No production NVRAM or Secure Boot keys.
+          qemu-system-x86_64 -machine q35,accel=tcg -cpu max -smp 2 -m 4096 \
+            -nodefaults -display none -device virtio-vga \
+            -device virtio-rng-pci -nic none -monitor none -no-reboot \
+            -serial "file:$work/serial.log" -qmp "unix:$work/qmp.sock,server=on,wait=off" \
+            -drive "if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd" \
+            -drive "if=pflash,format=raw,unit=1,file=$work/vars.fd" \
+            -drive "if=none,id=esp,format=raw,file=$work/esp-disk.img,readonly=on" \
+            -device virtio-blk-pci,drive=esp,bootindex=1 \
+            -drive "file=$work/stock.img,format=raw,if=virtio" \
+            -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny \
+            >"$work/qemu.log" 2>&1 &
+          qpid=$!
+          # Save bounded real framebuffer captures for review; do not enter credentials.
+          WORK="$work" python3 - <<'PY'
+          import hashlib, json, os, pathlib, socket, subprocess, time
+          work = pathlib.Path(os.environ["WORK"])
+          cap = pathlib.Path(os.environ["CAPTURE_DIR"])
+          deadline = time.monotonic() + 360
+          started = time.monotonic()
+          for _ in range(120):
+              if (work / "qmp.sock").exists():
+                  break
+              time.sleep(0.25)
+          sock = socket.socket(socket.AF_UNIX)
+          sock.settimeout(10)
+          sock.connect(str(work / "qmp.sock"))
+          stream = sock.makefile("rwb")
+          def read():
+              raw = stream.readline()
+              if not raw:
+                  raise RuntimeError("QMP disconnected")
+              return json.loads(raw)
+          def call(command, args=None):
+              req = {"execute": command}
+              if args is not None:
+                  req["arguments"] = args
+              stream.write(json.dumps(req).encode() + b"\n")
+              stream.flush()
+              while True:
+                  reply = read()
+                  if "error" in reply:
+                      raise RuntimeError(reply["error"])
+                  if "return" in reply:
+                      return reply["return"]
+          greeting = read()
+          assert "QMP" in greeting
+          call("qmp_capabilities")
+          samples = []
+          index = 0
+          observed = None
+          while time.monotonic() < deadline:
+              frame = work / "frame.ppm"
+              frame.unlink(missing_ok=True)
+              call("screendump", {"filename": str(frame)})
+              data = frame.read_bytes()
+              if not data.startswith(b"P6\n"):
+                  raise RuntimeError("invalid real framebuffer capture")
+              h = hashlib.sha256(data).hexdigest()
+              # Actual frames from QEMU; normalize dimensions for sampled playback.
+              image = cap / f"frame-{index:04d}.png"
+              subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(frame),
+                              "-vf", "scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2",
+                              "-frames:v", "1", str(image)], check=True)
+              if not samples or h != samples[-1]:
+                  print("FRAME", index, len(data), h, flush=True)
+                  samples.append(h)
+              with (cap / "capture-timing.jsonl").open("a") as out:
+                  out.write(json.dumps({"index": index, "elapsed_s": round(time.monotonic()-started, 3),
+                                        "framebuffer_sha256": h}) + "\n")
+              index += 1
+              serial = work / "serial.log"
+              # SDDM marker is a process check, not a desktop login; give greeter time to render.
+              if serial.exists() and b"STOCK_OBSERVATION_END" in serial.read_bytes():
+                  if not observed:
+                      observed = time.monotonic()
+                  elif time.monotonic() - observed >= 12:
+                      break
+              time.sleep(2)
+          print("REAL_FRAMEBUFFER_DISTINCT_TRANSITIONS", len(samples))
+          stream.close()
+          sock.close()
+          PY
+          # These are sampled playback, not realtime video; actual capture time is recorded.
+          ffmpeg -v error -y -framerate 1/2 -i "$CAPTURE_DIR/frame-%04d.png" -r 15 -c:v libx264 -pix_fmt yuv420p "$CAPTURE_DIR/sampled-boot.mp4"
+          ffmpeg -v error -y -framerate 1/2 -i "$CAPTURE_DIR/frame-%04d.png" -vf scale=480:-1 "$CAPTURE_DIR/sampled-boot.gif"
+          python3 - <<'INFO'
+          import json, os, pathlib
+          p=pathlib.Path(os.environ["CAPTURE_DIR"])
+          frames=list(p.glob("frame-*.png"))
+          assert frames
+          # Only stock synthetic guest imagery and timing metadata are retained.
+          assert all(x.stat().st_size < 8*1024*1024 for x in frames)
+          print("REAL_STOCK_FRAME_COUNT", len(frames))
+          (p/"README.txt").write_text("Stock synthetic Arch guest only. Frames captured from real QEMU framebuffer; normalized size 960x540. MP4/GIF show sampled framebuffer images approximately 2 seconds apart; precise capture timing is in JSONL. Not high-frame-rate real-time capture. Actual timing in capture-timing.jsonl. UEFI boot requires guest serial confirmation; SDDM process active does not mean KDE login. No credentials entered. Secure Boot, actual KDE login, NVIDIA, Aurora and physical boot are NOT TESTED.\n")
+          INFO
+          cat "$work/serial.log"
+          cat "$work/qemu.log"
+          grep -F STOCK_UEFI_BOOT_CONFIRMED "$work/serial.log"
+          grep -F STOCK_SDDM_ACTIVE "$work/serial.log"
+          grep -F STOCK_OBSERVATION_END "$work/serial.log"
+          echo "Guest SDDM process active; graphical visual correctness, Plymouth visibility and authenticated login require separate inspection."
+          echo "UEFI boot guest marker PASS. NOT TESTED: Secure Boot, actual KDE login, NVIDIA, physical hardware, Aurora."
+
+      - name: Upload stock guest screenshots only
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: stock-arch-kde-uefi-framebuffer
+          path: ${{ runner.temp }}/stock-kde-uefi-captures/
+          if-no-files-found: warn
+          retention-days: 1
