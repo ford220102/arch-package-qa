@@ -1,0 +1,627 @@
+name: Python-Steam and eventemitter signed Arch package qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/python-steam-qualification.yml']
+permissions: {}
+concurrency:
+  group: python-steam-qualification
+  cancel-in-progress: false
+jobs:
+  public-package-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Install official pinned cosign verifier
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+      - name: Verify the exact official Arch-project image
+        shell: bash
+        env:
+          ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+        run: |
+          set -euo pipefail
+          cosign verify "$ARCH_IMAGE" \
+            --certificate-identity-regexp '^https://gitlab\.archlinux\.org/archlinux/archlinux-docker//\.gitlab-ci\.yml@refs/tags/v20261220\.0\.641360$' \
+            --certificate-oidc-issuer https://gitlab.archlinux.org
+          docker pull --platform linux/amd64 "$ARCH_IMAGE"
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{.Architecture}}')" = amd64
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = 20261220.0.641360
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = d9f7a01562208910488140c54ffe402c3e7a231e
+      - name: Provision public signed dependencies, then build and test offline
+        shell: bash
+        env:
+          ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker rm -f arch-steam-provision >/dev/null 2>&1 || true
+            docker image rm arch-steam-provisioned:local >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          # Public source only. No checkout, secret, host mount, port, or Docker socket.
+          docker run --name arch-steam-provision --pull=never --platform linux/amd64 \
+            --cpus=2 --memory=3g --pids-limit=512 --security-opt=no-new-privileges \
+            -e LC_ALL=C.UTF-8 -i "$ARCH_IMAGE" /usr/bin/bash -seuo pipefail <<'PROVISION'
+          cat /etc/os-release
+          test "$(id -u)" = 0
+          grep -Eq '^SigLevel[[:space:]]*=[[:space:]]*Required([[:space:]]|$)' /etc/pacman.conf
+          pacman-key --init
+          pacman-key --populate archlinux
+          pkgs=(python python-cachetools python-certifi python-gevent python-lxml python-protobuf
+                python-pycryptodomex python-requests python-six python-vdf python-wsproto python-zstandard
+                protobuf python-build python-installer python-setuptools python-wheel python-pytest
+                python-vcrpy)
+          # Full signed rolling release transaction. No unofficial repo or partial upgrade.
+          pacman -Syu --noconfirm "${pkgs[@]}"
+          pacman -Q "${pkgs[@]}" archlinux-keyring base-devel fakeroot
+          # Fail closed if official packages no longer meet the exact recipe constraints.
+          pacman -T 'protobuf=37.1' 'python-protobuf>=37.1' 'python-protobuf<38' 'python-vdf=4.0'
+          test "$(protoc --version)" = 'libprotoc 37.1'
+          python -I -c 'import google.protobuf; print("protobuf Python", google.protobuf.__version__)'
+          useradd --create-home --shell /bin/bash qabuilder
+          work=/home/qabuilder/public-qa
+          install -d -o qabuilder -g qabuilder -m755 "$work" "$work/eventemitter" "$work/steam"
+          # AUR packaging origins: python-gevent-eventemitter 8e97ec7d24a98a690cfc53573fed67e3520d81c5
+          # python-steam bfda7b1318fcf2496f091a228b6cf382e3dd89ed; AI-assisted QA revision 3.2.
+          # Original permissive packaging and MIT upstream notices retained.
+          cat > "$work/eventemitter/PKGBUILD" <<'PUBLIC_SOURCE_0'
+          # Maintainer: Mark Wagie <mark dot wagie at proton dot me>
+          pkgname=python-gevent-eventemitter
+          _name=${pkgname#python-}
+          pkgver=2.1
+          pkgrel=6
+          pkgdesc="EventEmitter using gevent"
+          arch=('any')
+          url="https://github.com/rossengeorgiev/gevent-eventemitter"
+          license=('MIT')
+          depends=(
+            'python'
+            'python-gevent'
+          )
+          makedepends=(
+            'python-build'
+            'python-installer'
+            'python-setuptools'
+            'python-wheel'
+          )
+          checkdepends=('python-pytest')
+          source=("$_name-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+          sha256sums=('ec44e3a69c3eab31462babc089d6d650be49e5186258f6284e43b9c7398926b1')
+          
+          build() {
+            cd "$_name-$pkgver"
+            python -m build --wheel --no-isolation
+          }
+          
+          check() {
+            cd "$_name-$pkgver"
+            python -m venv --clear --without-pip --system-site-packages test-env
+            test-env/bin/python -m installer dist/*.whl
+            test-env/bin/python -I -m pytest
+          }
+          
+          package() {
+            cd "$_name-$pkgver"
+            python -m installer --destdir="$pkgdir" dist/*.whl
+          }
+          PUBLIC_SOURCE_0
+          cat > "$work/eventemitter/LICENSE.aur" <<'PUBLIC_SOURCE_1'
+          Copyright Arch Linux Contributors
+          
+          Permission to use, copy, modify, and/or distribute this software for
+          any purpose with or without fee is hereby granted.
+          
+          THE SOFTWARE IS PROVIDED “AS IS” AND THE AUTHOR DISCLAIMS ALL
+          WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES
+          OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE
+          FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY
+          DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN
+          AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT
+          OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+          PUBLIC_SOURCE_1
+          cat > "$work/steam/LICENSE.aur" <<'PUBLIC_SOURCE_2'
+          Copyright Arch Linux Contributors
+          
+          Permission to use, copy, modify, and/or distribute this software for
+          any purpose with or without fee is hereby granted.
+          
+          THE SOFTWARE IS PROVIDED “AS IS” AND THE AUTHOR DISCLAIMS ALL
+          WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES
+          OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE
+          FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY
+          DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN
+          AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT
+          OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+          PUBLIC_SOURCE_2
+          cat > "$work/steam/LICENSE.upstream" <<'PUBLIC_SOURCE_3'
+          Copyright (c) 2015 Rossen Georgiev <rossen@rgp.io>
+          
+          Permission is hereby granted, free of charge, to any person obtaining a copy of
+          this software and associated documentation files (the "Software"), to deal in
+          the Software without restriction, including without limitation the rights to
+          use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+          of the Software, and to permit persons to whom the Software is furnished to do
+          so, subject to the following conditions:
+          
+          The above copyright notice and this permission notice shall be included in all
+          copies or substantial portions of the Software.
+          
+          THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+          IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+          FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+          AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+          LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+          OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+          SOFTWARE.
+          PUBLIC_SOURCE_3
+          cat > "$work/steam/PKGBUILD" <<'PUBLIC_SOURCE_4'
+          # Maintainer: Mark Wagie <mark dot wagie at proton dot me>
+          pkgname=python-steam
+          _name=${pkgname#python-}
+          _pkgver=2.0.0-alpha1
+          pkgver=${_pkgver//-/.}
+          pkgrel=3.2
+          pkgdesc="Python package for interacting with Steam"
+          arch=('any')
+          url="https://github.com/solsticegamestudios/steam"
+          license=('MIT')
+          depends=(
+            'python'
+            'python-cachetools'
+            'python-certifi'
+            'python-gevent'
+            'python-gevent-eventemitter'
+            'python-lxml'
+            'python-protobuf>=37.1'
+            'python-protobuf<38'
+            'python-pycryptodomex'
+            'python-requests'
+            'python-six'
+            'python-vdf=4.0'
+            'python-wsproto'
+            'python-zstandard'
+          )
+          makedepends=(
+            'protobuf=37.1'
+            'python-build'
+            'python-installer'
+            'python-setuptools'
+            'python-wheel'
+          )
+          checkdepends=(
+            'python-pytest'
+            'python-vcrpy'
+          )
+          replaces=('python-steam-solstice')
+          source=("$_name-${_pkgver}.tar.gz::$url/archive/refs/tags/v${_pkgver}.tar.gz"
+                  'https://github.com/solsticegamestudios/steam/pull/14.patch'
+                  'pkg_resources.patch'
+                  'python-steam-vsz-integrity.patch'
+                  'python-steam-versions-report.patch'
+                  'python-steam-protobuf-compat.patch'
+                  'python-steam-core-cm-test-fixture.patch'
+                  'test_cdn_integrity.py'
+                  'test_versions_report_aur.py'
+                  'test_proto_descriptor_compat.py'
+                  'offline-arch-tests.py'
+                  'python-steam-arch-generated-metadata.patch')
+          sha256sums=('6447a3c97248885b44b73fec3bdcaee0421fe3e6e062d1bb195b9de3acc7eb0a'
+                      '70d3ba6f86f341c9b00ba43fa5feec76870bc4421e6b528e3378f9b2a7d30221'
+                      '91fee1a59979dd29ee9667b60bd3b20e542923b98a129e90db1cbdddc3a68827'
+                      '1d3b2d53a2f8bc6b85f6429df080bde9e3930ffb16c5fe05b4d1a43e1a0ced6f'
+                      'aa606127c1c01bd9637763619fb6acb25f7fdd186d42ee0738953942bc8fdedc'
+                      'd154941e114a8a3f6927b5993e3bf1fafd335424d9b00b974b05f336ccf2e45a'
+                      'fc5da1c1e728f63938d72de089263413f0f44a8c1d334985a7b722e26172861f'
+                      '3c1f956bae6e11d3e7d053f41aa52ca41d7abeb229fb0ba0f2a704e0a902d82b'
+                      '68c30830d19b1107d2da36d8d8fe9509a9703fcf3152c750b77d758bf19299dd'
+                      'af475ce40cdeb5fe79ad799999a3362379babb418f7a438d602710e2822d0ac9'
+                      'e0925f147da8994038e6a49b735025315ac7ea4b0959b29e302521e5e2abe205'
+                      '1dee01e5949fc3adf1b9c70fabfcad3380cd9802c3fd942d9b546f90dde525a8')
+          
+          prepare() {
+            cd "$_name-${_pkgver}"
+          
+            # Regenerate protos
+            sed -i 's/protoc3/protoc/g' Makefile
+            make pb_compile
+            make pb_services
+            make pb_gen_enums
+          
+            # cdn: Add ZSTD support
+            # https://github.com/solsticegamestudios/steam/issues/13
+            patch -Np1 -i ../14.patch
+          
+            # pkg_resources deprecated in Setuptools 82+
+            # https://archlinux.org/todo/python-pkg_resources-deprecation/
+            patch -Np1 -i ../pkg_resources.patch
+          
+            # Local qualified fixes: keep runtime and test-fixture changes separate.
+            patch -Np1 -i "../python-steam-vsz-integrity.patch"
+            patch -Np1 -i "../python-steam-versions-report.patch"
+            patch -Np1 -i "../python-steam-protobuf-compat.patch"
+            patch -Np1 -i "../python-steam-core-cm-test-fixture.patch"
+            patch -Np1 -i "../python-steam-arch-generated-metadata.patch"
+            install -m644 "../test_cdn_integrity.py" "../test_versions_report_aur.py" "../test_proto_descriptor_compat.py" tests/
+          }
+          
+          build() {
+            cd "$_name-${_pkgver}"
+            python -m build --wheel --no-isolation
+          }
+          
+          check() {
+            cd "$_name-${_pkgver}"
+            python -m venv --clear --without-pip --system-site-packages test-env
+            test-env/bin/python -m installer dist/*.whl
+          
+            # The full suite, including previously failing modules, with no live login/network.
+            PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 test-env/bin/python -I "$srcdir/offline-arch-tests.py"
+          }
+          
+          package() {
+            cd "$_name-${_pkgver}"
+            python -m installer --destdir="$pkgdir" dist/*.whl
+          
+            install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
+          }
+          PUBLIC_SOURCE_4
+          cat > "$work/steam/offline-arch-tests.py" <<'PUBLIC_SOURCE_5'
+          """Run all packaged Steam tests with real network connections denied."""
+          import sys
+          import steam
+          
+          def audit(event, args):
+              if event in {"socket.connect", "socket.getaddrinfo", "socket.gethostbyname",
+                           "socket.gethostbyname_ex", "socket.sendto", "socket.gethostbyaddr"}:
+                  raise RuntimeError(f"Network operation blocked: {event}")
+          
+          sys.addaudithook(audit)
+          print(f"Testing Steam package from: {steam.__file__}")
+          import pytest
+          raise SystemExit(pytest.main(["-q", "tests"]))
+          PUBLIC_SOURCE_5
+          cat > "$work/steam/pkg_resources.patch" <<'PUBLIC_SOURCE_6'
+          diff -Npur a/steam/versions_report/__init__.py b/steam/versions_report/__init__.py
+          --- a/steam/versions_report/__init__.py	2024-08-06 00:00:25.000000000 -0600
+          +++ b/steam/versions_report/__init__.py	2026-04-06 14:02:38.748729779 -0600
+          @@ -10,9 +10,9 @@ def versions_report():
+               # dependecy versions
+               print("\nDependencies:")
+           
+          -    import pkg_resources
+          +    import importlib.metadata
+           
+          -    installed_pkgs = {pkg.project_name.lower(): pkg.version for pkg in pkg_resources.working_set}
+          +    installed_packages = [package.name for package in importlib.metadata.distributions()]
+           
+               for dep in [
+                           "vdf",
+          @@ -25,7 +25,7 @@ def versions_report():
+                           "enum34",
+                           "win-inet-pton",
+                           ]:
+          -        print("{:>20}: {}".format(dep, installed_pkgs.get(dep.lower(), "Not Installed")))
+          +        print("{:>20}: {}".format(dep, installed_packages.get(dep.lower(), "Not Installed")))
+           
+               # python runtime
+               print("\nPython runtime:")
+          PUBLIC_SOURCE_6
+          cat > "$work/steam/python-steam-arch-generated-metadata.patch" <<'PUBLIC_SOURCE_7'
+          --- a/setup.py
+          +++ b/setup.py
+          @@ -18,15 +18,16 @@
+               'pycryptodomex>=3.21.0',
+               'requests>=2.32.2',
+               'cachetools>=5.5.2',
+          -    'vdf @ git+https://github.com/solsticegamestudios/vdf.git@v4.0'
+          +    'vdf==4.0'
+           ]
+           
+           install_extras = {
+               'client': [
+                   'gevent>=22.10',
+          -        'protobuf~=5.29.3',
+          +        'protobuf>=7.37.1,<8',
+                   'gevent-eventemitter~=2.1',
+          -        'wsproto~=1.2.0'
+          +        'wsproto>=1.2,<2',
+          +        'zstandard>=0.23,<1'
+               ],
+           }
+           
+          PUBLIC_SOURCE_7
+          cat > "$work/steam/python-steam-core-cm-test-fixture.patch" <<'PUBLIC_SOURCE_8'
+          --- a/tests/test_core_cm.py
+          +++ b/tests/test_core_cm.py
+          @@ -1,5 +1,5 @@
+           import unittest
+          -from unittest.mock import patch
+          +from unittest.mock import MagicMock, patch
+           import gevent
+           import gevent.queue
+           
+          @@ -35,13 +35,18 @@
+           
+                   # TODO: Tests for WebsocketConnection
+           
+          -        # mock out TCPConnection
+          -        patcher = patch('steam.core.cm.TCPConnection', autospec=True)
+          -        self.addCleanup(patcher.stop)
+          -        self.conn = patcher.start().return_value
+          -
+          +        # Keep TCPConnection a class because production connect() uses isinstance.
+                   self.conn_in = gevent.queue.Queue()
+          -        self.conn.__iter__.return_value = self.conn_in
+          +        class FakeTCPConnection:
+          +            connect = MagicMock()
+          +            disconnect = MagicMock()
+          +            put_message = MagicMock()
+          +            __iter__ = MagicMock(return_value=self.conn_in)
+          +
+          +        self.conn = FakeTCPConnection()
+          +        patcher = patch('steam.core.cm.TCPConnection', new=FakeTCPConnection)
+          +        self.addCleanup(patcher.stop)
+          +        patcher.start()
+           
+                   # mock out CMServerList
+                   patcher = patch('steam.core.cm.CMServerList', autospec=True)
+          PUBLIC_SOURCE_8
+          cat > "$work/steam/python-steam-protobuf-compat.patch" <<'PUBLIC_SOURCE_9'
+          --- a/steam/utils/proto.py
+          +++ b/steam/utils/proto.py
+          @@ -5,6 +5,13 @@
+           protobuf_mask = 0x80000000
+           
+           
+          +def _is_repeated_field(desc):
+          +    """Support protobuf before and after the FieldDescriptor.label removal."""
+          +    if hasattr(desc, "is_repeated"):
+          +        return desc.is_repeated
+          +    return desc.label == desc.LABEL_REPEATED
+          +
+          +
+           def is_proto(emsg):
+               """
+               :param emsg: emsg number
+          @@ -47,12 +54,12 @@
+           
+               for desc, field in message.ListFields():
+                   if desc.type == desc.TYPE_MESSAGE:
+          -            if desc.label == desc.LABEL_REPEATED:
+          +            if _is_repeated_field(desc):
+                           data[desc.name] = list(map(proto_to_dict, field))
+                       else:
+                           data[desc.name] = proto_to_dict(field)
+                   else:
+          -            data[desc.name] = list(field) if desc.label == desc.LABEL_REPEATED else field
+          +            data[desc.name] = list(field) if _is_repeated_field(desc) else field
+           
+               return data
+           
+          @@ -79,7 +86,7 @@
+                   desc = field_descs[key]
+           
+                   if desc.type == desc.TYPE_MESSAGE:
+          -            if desc.label == desc.LABEL_REPEATED:
+          +            if _is_repeated_field(desc):
+                           if not isinstance(val, _list_types):
+                               raise TypeError(f"Expected {repr(key)} to be of type list, got {type(val)}")
+           
+          PUBLIC_SOURCE_9
+          cat > "$work/steam/python-steam-versions-report.patch" <<'PUBLIC_SOURCE_10'
+          --- a/steam/versions_report/__init__.py
+          +++ b/steam/versions_report/__init__.py
+          @@ -11,7 +11,7 @@
+           
+               import importlib.metadata
+           
+          -    installed_packages = [package.name for package in importlib.metadata.distributions()]
+          +    installed_packages = {package.name.lower(): package.version for package in importlib.metadata.distributions()}
+           
+               for dep in [
+                           "vdf",
+          PUBLIC_SOURCE_10
+          cat > "$work/steam/python-steam-vsz-integrity.patch" <<'PUBLIC_SOURCE_11'
+          --- a/steam/client/cdn.py
+          +++ b/steam/client/cdn.py
+          @@ -671,16 +671,17 @@
+                               raise SteamError("VZ: CRC32 checksum doesn't match for decompressed data")
+                       elif data[:3] == b'VSZ':
+                           if data[-3:] != b'zsv':
+          -                    raise SteamError("%s %s VSZ: Invalid footer: %s" % (self.path, chunk_id, repr(data[-2:])))
+          +                    raise SteamError(f"VSZ: Invalid footer for depot {depot_id} chunk {chunk_id}: {data[-3:]!r}")
+                           if data[3:4] != b'a':
+          -                    raise SteamError("%s %s VSZ: Invalid version: %s" % (self.path, chunk_id, repr(data[2:3])))
+          +                    raise SteamError(f"VSZ: Invalid version for depot {depot_id} chunk {chunk_id}: {data[3:4]!r}")
+           
+                           crc32_header = struct.unpack_from('<I', data, 4)[0]
+                           crc32_footer = struct.unpack_from('<I', data, -15)[0]
+                           size_decompressed = struct.unpack_from('<I', data, -11)[0]
+                           data = ZSTDDecompress(data[8 : -15])[:size_decompressed]
+          -                if crc32(data) != crc32_header != crc32_footer:
+          -                    raise SteamError("%s %s VSZ: CRC32 checksum doesn't match for decompressed data" % (self.path, chunk_id))
+          +                checksum = crc32(data)
+          +                if checksum != crc32_header or checksum != crc32_footer:
+          +                    raise SteamError(f"VSZ: CRC32 checksum doesn't match for depot {depot_id} chunk {chunk_id}")
+                       else:
+                           with ZipFile(BytesIO(data)) as zf:
+                               data = zf.read(zf.filelist[0])
+          PUBLIC_SOURCE_11
+          cat > "$work/steam/test_cdn_integrity.py" <<'PUBLIC_SOURCE_12'
+          """Offline regression tests for CDNClient: synthetic content, no Steam login."""
+          from binascii import crc32
+          from io import BytesIO
+          from types import SimpleNamespace
+          from unittest import TestCase, mock
+          from zipfile import ZipFile
+          from struct import pack
+          from zstandard import ZstdCompressor
+          from steam.client.cdn import CDNClient
+          from steam.exceptions import SteamError
+          
+          class CDNIntegrity(TestCase):
+              def setUp(self):
+                  # Avoid constructor: it contacts Steam content servers and requires login.
+                  self.client = object.__new__(CDNClient)
+                  self.client._chunk_cache = {}
+                  self.client.get_depot_key = mock.Mock(return_value=b'local-test-key')
+                  self.client.cdn_cmd = mock.Mock()
+                  self.data = b"synthetic CRC verification"
+              def _invoke(self, synthetic):
+                  self.client.cdn_cmd.return_value = SimpleNamespace(content=synthetic)
+                  with mock.patch("steam.client.cdn.symmetric_decrypt", side_effect=lambda data, key: data):
+                      return self.client.get_chunk(1, 2, "test-chunk")
+              def _vsz(self, header=0, footer=0, version=b'a', marker=b'zsv'):
+                  checksum = crc32(self.data)
+                  return b'VSZ' + version + pack('<I', checksum ^ header) + ZstdCompressor().compress(self.data) + pack('<II', checksum ^ footer, len(self.data)) + b'\x00' * 4 + marker
+              def _reject(self, **kw):
+                  with self.assertRaises(SteamError):
+                      self._invoke(self._vsz(**kw))
+                  self.assertEqual(self.client._chunk_cache, {})
+              def test_correct_vsz_and_cache(self):
+                  self.assertEqual(self._invoke(self._vsz()), self.data)
+                  self.assertEqual(self._invoke(self._vsz()), self.data)
+                  self.client.cdn_cmd.assert_called_once()
+              def test_equal_but_incorrect_checksums(self):
+                  self._reject(header=1, footer=1)
+              def test_only_header_incorrect(self):
+                  self._reject(header=1)
+              def test_only_footer_incorrect(self):
+                  self._reject(footer=1)
+              def test_both_incorrect_and_different(self):
+                  self._reject(header=1, footer=2)
+              def test_bad_footer_marker(self):
+                  self._reject(marker=b'bad')
+              def test_bad_version(self):
+                  self._reject(version=b'b')
+              def test_zip_content(self):
+                  mem = BytesIO()
+                  with ZipFile(mem, 'w') as archive:
+                      archive.writestr('data', self.data)
+                  self.assertEqual(self._invoke(mem.getvalue()), self.data)
+          PUBLIC_SOURCE_12
+          cat > "$work/steam/test_proto_descriptor_compat.py" <<'PUBLIC_SOURCE_13'
+          """Public protobuf 5 and 7 descriptor API compatibility."""
+          from unittest import TestCase
+          from google.protobuf.descriptor_pb2 import FileDescriptorProto
+          from steam.utils.proto import proto_fill_from_dict, proto_to_dict
+          
+          class ProtoDescriptorCompatibility(TestCase):
+              def test_fill_and_convert_repeated_scalar(self):
+                  message = FileDescriptorProto()
+                  expected = {"name": "synthetic.proto", "dependency": ["one.proto", "two.proto"]}
+                  self.assertEqual(proto_to_dict(proto_fill_from_dict(message, expected)), expected)
+              def test_merge_replaces_repeated_scalar(self):
+                  message = FileDescriptorProto(name="synthetic.proto", dependency=["old.proto"])
+                  proto_fill_from_dict(message, {"dependency": ["new.proto"]}, clear=False)
+                  self.assertEqual(proto_to_dict(message), {"name": "synthetic.proto", "dependency": ["new.proto"]})
+          PUBLIC_SOURCE_13
+          cat > "$work/steam/test_versions_report_aur.py" <<'PUBLIC_SOURCE_14'
+          """Regression for AUR importlib.metadata migration; use fake distributions only."""
+          from contextlib import redirect_stdout
+          from io import StringIO
+          from types import SimpleNamespace
+          from unittest import TestCase, mock
+          from steam.versions_report import versions_report
+          
+          class VersionsReport(TestCase):
+              @mock.patch('importlib.metadata.distributions', return_value=[
+                  SimpleNamespace(name='vdf', version='4.0'),
+                  SimpleNamespace(name='Requests', version='2.32.5'),
+              ])
+              def test_versions_report(self, _mock):
+                  out = StringIO()
+                  with redirect_stdout(out):
+                      versions_report()
+                  self.assertIn('vdf: 4.0', out.getvalue())
+                  self.assertIn('requests: 2.32.5', out.getvalue())
+                  self.assertIn('protobuf: Not Installed', out.getvalue())
+          PUBLIC_SOURCE_14
+          cd "$work"
+          sha256sum --strict -c <<'EXPECTED_PUBLIC_TEXT'
+          a0ba7382f1ff42c6163be194e60489a4d6b7360bbc2f15c1b7519ed3f912d938  eventemitter/PKGBUILD
+          7056c04df17a4e0f0bac9f787f347c9cd892cee6323d1c89528090afd0b934a3  eventemitter/LICENSE.aur
+          7056c04df17a4e0f0bac9f787f347c9cd892cee6323d1c89528090afd0b934a3  steam/LICENSE.aur
+          87c46dbdd422e99400f428873b6a23fd5526d3362926ba17351db7c45771bdea  steam/LICENSE.upstream
+          2b09b87915ca6cc6ab3eb8e43f740ec508dc4b5157cb4da8ac60257ab6dd3ac0  steam/PKGBUILD
+          e0925f147da8994038e6a49b735025315ac7ea4b0959b29e302521e5e2abe205  steam/offline-arch-tests.py
+          91fee1a59979dd29ee9667b60bd3b20e542923b98a129e90db1cbdddc3a68827  steam/pkg_resources.patch
+          1dee01e5949fc3adf1b9c70fabfcad3380cd9802c3fd942d9b546f90dde525a8  steam/python-steam-arch-generated-metadata.patch
+          fc5da1c1e728f63938d72de089263413f0f44a8c1d334985a7b722e26172861f  steam/python-steam-core-cm-test-fixture.patch
+          d154941e114a8a3f6927b5993e3bf1fafd335424d9b00b974b05f336ccf2e45a  steam/python-steam-protobuf-compat.patch
+          aa606127c1c01bd9637763619fb6acb25f7fdd186d42ee0738953942bc8fdedc  steam/python-steam-versions-report.patch
+          1d3b2d53a2f8bc6b85f6429df080bde9e3930ffb16c5fe05b4d1a43e1a0ced6f  steam/python-steam-vsz-integrity.patch
+          3c1f956bae6e11d3e7d053f41aa52ca41d7abeb229fb0ba0f2a704e0a902d82b  steam/test_cdn_integrity.py
+          af475ce40cdeb5fe79ad799999a3362379babb418f7a438d602710e2822d0ac9  steam/test_proto_descriptor_compat.py
+          68c30830d19b1107d2da36d8d8fe9509a9703fcf3152c750b77d758bf19299dd  steam/test_versions_report_aur.py
+          EXPECTED_PUBLIC_TEXT
+          chown -R qabuilder:qabuilder "$work"
+          # Fetch and verify exact pinned public source checksums using ordinary makepkg.
+          runuser -u qabuilder -- env HOME=/home/qabuilder LC_ALL=C.UTF-8 bash -seuo pipefail <<'FETCH'
+          test "$(id -u)" != 0
+          cd /home/qabuilder/public-qa/eventemitter
+          makepkg --verifysource --noconfirm
+          cd /home/qabuilder/public-qa/steam
+          makepkg --verifysource --noconfirm
+          FETCH
+          PROVISION
+          # Local ephemeral runner image only, never pushed. CI build key does not exist yet.
+          docker commit arch-steam-provision arch-steam-provisioned:local >/dev/null
+          docker rm arch-steam-provision
+          # Actual network-disabled container for compilation, tests and candidate installs.
+          docker run --rm --pull=never --network none \
+            --cpus=2 --memory=3g --pids-limit=512 --security-opt=no-new-privileges \
+            -e LC_ALL=C.UTF-8 -i arch-steam-provisioned:local /usr/bin/bash -seuo pipefail <<'OFFLINE'
+          cat /proc/net/dev
+          test "$(id -u)" = 0
+          grep -Eq '^SigLevel[[:space:]]*=[[:space:]]*Required([[:space:]]|$)' /etc/pacman.conf
+          # Fresh one-day test-only signing key in offline isolated runner.
+          runuser -u qabuilder -- env HOME=/home/qabuilder LC_ALL=C.UTF-8 bash -seuo pipefail <<'KEY'
+          test "$(id -u)" != 0
+          gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key 'Arch QA ephemeral CI build <qa@example.invalid>' ed25519 sign 1d
+          fpr=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1=="fpr" {print $10; exit}')
+          test "${#fpr}" = 40
+          printf '%s\n' "$fpr" > /home/qabuilder/public-qa/ci-key-fingerprint.txt
+          gpg --batch --export "$fpr" > /home/qabuilder/public-qa/ci-key.pub
+          KEY
+          work=/home/qabuilder/public-qa
+          fpr=$(cat "$work/ci-key-fingerprint.txt")
+          [[ "$fpr" =~ ^[A-F0-9]{40}$ ]]
+          pacman-key --add "$work/ci-key.pub"
+          pacman-key --lsign-key "$fpr"
+          # First the AUR-only eventemitter dependency; all official dependencies already verified.
+          runuser -u qabuilder -- env HOME=/home/qabuilder LC_ALL=C.UTF-8 bash -seuo pipefail <<'EVENT'
+          test "$(id -u)" != 0
+          fpr=$(cat /home/qabuilder/public-qa/ci-key-fingerprint.txt)
+          cd /home/qabuilder/public-qa/eventemitter
+          pacman -T python python-gevent python-build python-installer python-setuptools python-wheel python-pytest
+          makepkg --cleanbuild --clean --check --sign --key "$fpr" --noconfirm
+          EVENT
+          eventpkg="$work/eventemitter/python-gevent-eventemitter-2.1-6-any.pkg.tar.zst"
+          test -f "$eventpkg" && test -f "$eventpkg.sig"
+          pacman-key --verify "$eventpkg.sig" "$eventpkg"
+          pacman -Qp "$eventpkg"
+          sha256sum "$eventpkg"
+          pacman -U --noconfirm "$eventpkg"
+          pacman -Qi python-gevent-eventemitter | grep -Eq '^Validated By[[:space:]]*:[[:space:]]*.*Signature'
+          python -I -c 'import eventemitter; print("eventemitter",eventemitter.__file__)'
+          # Next exact 3.2 candidate: normal makepkg dependency checks and full test suite.
+          runuser -u qabuilder -- env HOME=/home/qabuilder LC_ALL=C.UTF-8 bash -seuo pipefail <<'STEAM'
+          test "$(id -u)" != 0
+          fpr=$(cat /home/qabuilder/public-qa/ci-key-fingerprint.txt)
+          cd /home/qabuilder/public-qa/steam
+          pacman -T python-gevent-eventemitter 'protobuf=37.1' 'python-protobuf>=37.1' 'python-protobuf<38' 'python-vdf=4.0'
+          makepkg --cleanbuild --clean --check --sign --key "$fpr" --noconfirm
+          STEAM
+          steampkg="$work/steam/python-steam-2.0.0.alpha1-3.2-any.pkg.tar.zst"
+          test -f "$steampkg" && test -f "$steampkg.sig"
+          pacman-key --verify "$steampkg.sig" "$steampkg"
+          pacman -Qp "$steampkg"
+          sha256sum "$steampkg"
+          pacman -U --noconfirm "$steampkg"
+          pacman -Qi python-steam | grep -Eq '^Validated By[[:space:]]*:[[:space:]]*.*Signature'
+          pacman -Q python-steam python-gevent-eventemitter
+          python -I -c 'import steam, steam.client.cdn, steam.core.cm, eventemitter; print("Installed package:",steam.__file__,eventemitter.__file__)'
+          echo 'PASS: signed local eventemitter and python-steam 3.2 packages, installed and checked in offline isolated runner only'
+          OFFLINE
