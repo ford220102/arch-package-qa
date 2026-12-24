@@ -1,0 +1,75 @@
+name: NvPCR guest prerequisites only (no boot test)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nvpcr-prerequisites.yml'
+
+permissions: {}
+
+concurrency:
+  group: nvpcr-guest-prerequisites
+  cancel-in-progress: false
+
+jobs:
+  prerequisites-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Confirm authorized public standard runner and resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, shutil
+          event = json.load(open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8'))
+          assert os.environ['GITHUB_REPOSITORY'] == 'ford220102/arch-package-qa'
+          assert event['repository']['private'] is False
+          assert os.uname().machine == 'x86_64'
+          free = shutil.disk_usage(os.environ['RUNNER_TEMP']).free
+          ram = int(next(line.split()[1] for line in open('/proc/meminfo') if line.startswith('MemAvailable:'))) * 1024
+          print(f'Runner scratch available GiB: {free / 2**30:.2f}')
+          print(f'Runner RAM available GiB: {ram / 2**30:.2f}')
+          assert free >= 8 * 2**30, 'Insufficient scratch for a bounded guest image'
+          assert ram >= 6 * 2**30, 'Insufficient RAM for a bounded guest'
+          PY
+      - name: Check distribution package availability (metadata only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pkg in qemu-system-x86 swtpm swtpm-tools ovmf python3-virt-firmware pacman-package-manager archlinux-keyring mkosi; do
+            candidate=$(apt-cache policy "$pkg" | awk '$1 == "Candidate:" {print $2; exit}')
+            test -n "$candidate" && test "$candidate" != '(none)' || { echo "BLOCKED: missing apt package metadata for $pkg"; exit 1; }
+            printf '%s: %s\n' "$pkg" "$candidate"
+          done
+          echo 'Metadata availability only; no packages installed or signatures verified here.'
+      - name: Check exact official Arch package and signature availability (not verification)
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=https://archive.archlinux.org/packages
+          for name in systemd systemd-libs systemd-sysvcompat systemd-ukify; do
+            url="$archive/s/$name/$name-263-1-x86_64.pkg.tar.zst"
+            curl --fail --silent --show-error --location --head --connect-timeout 10 --max-time 25 --retry 1 "$url" >/dev/null
+            curl --fail --silent --show-error --location --head --connect-timeout 10 --max-time 25 --retry 1 "$url.sig" >/dev/null
+            echo "$name 263-1 archive + signature endpoints reachable; signatures NOT VERIFIED"
+          done
+          mkinitcpio="$archive/m/mkinitcpio/mkinitcpio-42.2-1-any.pkg.tar.zst"
+          curl --fail --silent --show-error --location --head --connect-timeout 10 --max-time 25 --retry 1 "$mkinitcpio" >/dev/null
+          curl --fail --silent --show-error --location --head --connect-timeout 10 --max-time 25 --retry 1 "$mkinitcpio.sig" >/dev/null
+          echo 'mkinitcpio 42.2-1 archive + signature endpoints reachable; signatures NOT VERIFIED'
+          echo 'A reachable archive is not a verified coherent guest distribution.'
+      - name: Qualification status (non-boot preflight only)
+        shell: bash
+        run: |
+          {
+            echo '## NvPCR guest prerequisites only'
+            echo 'Preflight checks completed; no immutable signed guest root filesystem has been assembled or verified.'
+            echo 'Guest Secure Boot: NOT TESTED'
+            echo 'Guest swtpm and NvPCR hardware/login: NOT TESTED'
+            echo 'Coherent initrd/systemd263 and signed-policy qualification: NOT TESTED'
+            echo 'No image, TPM state, firmware variables, certificate or private key was generated or uploaded.'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo 'No full qualification PASS implied by this preflight success.'
