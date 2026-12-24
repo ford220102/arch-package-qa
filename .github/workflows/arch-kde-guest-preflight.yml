@@ -1,0 +1,62 @@
+name: Arch KDE guest package QA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/arch-kde-guest-preflight.yml'
+permissions: {}
+concurrency:
+  group: arch-kde-guest-preflight
+  cancel-in-progress: false
+jobs:
+  signed-guest-packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+    steps:
+      - name: Check workspace capacity and runner boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "${RUNNER_TEMP}"
+          free -h
+          test "$(df -Pk "${RUNNER_TEMP}" | awk 'END{print $4}')" -ge 8388608
+          command -v docker
+      - name: Install pinned cosign verifier
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+      - name: Verify the previously qualified Arch project image
+        shell: bash
+        run: |
+          set -euo pipefail
+          cosign verify "$ARCH_IMAGE" \
+            --certificate-identity-regexp '^https://gitlab\.archlinux\.org/archlinux/archlinux-docker//\.gitlab-ci\.yml@refs/tags/v20261220\.0\.641360$' \
+            --certificate-oidc-issuer https://gitlab.archlinux.org
+          docker pull --platform linux/amd64 "$ARCH_IMAGE"
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{.Architecture}}')" = amd64
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = d9f7a01562208910488140c54ffe402c3e7a231e
+      - name: Official signed packages and actual installation in a disposable guest root
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --pull=never --platform linux/amd64 \
+            --cpus=3 --memory=6g --pids-limit=1024 --security-opt=no-new-privileges \
+            -e LC_ALL=C.UTF-8 "$ARCH_IMAGE" /bin/bash -seuo pipefail -c '
+              pacman-conf SigLevel | tee /tmp/signature-policy.txt
+              grep -q Required /tmp/signature-policy.txt
+              ! grep -Eq "Never|TrustAll" /tmp/signature-policy.txt
+              pacman -Syu --noconfirm --needed archlinux-keyring
+              pacman -Syu --noconfirm --needed base linux linux-lts linux-firmware mkinitcpio systemd plymouth sddm plasma-desktop plasma-workspace kwin wayland mesa xorg-server-xwayland konsole
+              pacman -Q linux linux-lts systemd plymouth sddm plasma-desktop plasma-workspace kwin wayland mesa xorg-server-xwayland
+              pacman -Qk linux linux-lts plymouth sddm plasma-desktop plasma-workspace kwin
+              test -x /usr/bin/plymouth
+              test -x /usr/bin/plymouthd
+              test -x /usr/bin/sddm
+              test -x /usr/bin/kwin_wayland
+              test -x /usr/bin/startplasma-wayland
+              df -h /
+              du -sh /usr /boot
+              echo GUEST_PACKAGE_INSTALL_RC=0
+              echo "NOT TESTED: UEFI/Secure Boot/actual VM boot and desktop; disposable root only."
+            '
