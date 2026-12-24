@@ -77,8 +77,9 @@ jobs:
           install -d -m700 /tmp/qa-out
           cat > "$work/mkinitcpio.conf" <<'CONF'
           MODULES=(virtio_pci virtio_blk ext4 tpm_tis)
-          BINARIES=()
-          FILES=()
+          # Stock systemd synchronization assets omitted from mkinitcpio 42.2's systemd hook.
+          BINARIES=(/usr/lib/systemd/system-generators/systemd-tpm2-generator)
+          FILES=(/usr/lib/systemd/system/tpm2.target)
           HOOKS=(base systemd modconf kms keyboard sd-vconsole plymouth block filesystems fsck)
           COMPRESSION="zstd"
           CONF
@@ -89,7 +90,7 @@ jobs:
           kver="${kvers[0]}"
           mkinitcpio -c "$work/mkinitcpio.conf" -k "$kver" -g "$work/initramfs.img"
           lsinitcpio -l "$work/initramfs.img" > "$work/initramfs.list"
-          for entry in usr/lib/systemd/systemd usr/lib/systemd/system/systemd-tpm2-setup-early.service usr/bin/plymouthd usr/share/plymouth/themes/bgrt/bgrt.plymouth; do
+          for entry in usr/lib/systemd/systemd usr/lib/systemd/system/systemd-tpm2-setup-early.service usr/lib/systemd/system/tpm2.target usr/lib/systemd/system-generators/systemd-tpm2-generator usr/bin/plymouthd usr/share/plymouth/themes/bgrt/bgrt.plymouth; do
             grep -Fx "$entry" "$work/initramfs.list"
           done
           mkdir "$work/unpacked"
