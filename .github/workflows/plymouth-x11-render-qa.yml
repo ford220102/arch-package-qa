@@ -80,7 +80,7 @@ jobs:
           xdpyinfo >/dev/null
           magick import -window root -depth 8 /tmp/baseline.png
           # Actual stock daemon only; no host display or TTY is mounted.
-          plymouthd --no-daemon --debug --debug-file=/tmp/plymouth-debug.log --mode=boot --kernel-command-line='quiet splash' >/tmp/plymouth-daemon.log 2>&1 &
+          # Explicit documented GUI preview mode: the runner's serial console is not a GUI.\n          # These are process options only and never alter the kernel command line or firmware.\n          plymouthd --help | grep -q -- '--ignore-serial-consoles'\n          plymouthd --help | grep -q -- '--graphical-boot'\n          plymouthd --ignore-serial-consoles --graphical-boot --no-daemon --debug --debug-file=/tmp/plymouth-debug.log --mode=boot --kernel-command-line='quiet splash' >/tmp/plymouth-daemon.log 2>&1 &
           dp=$!
           for n in {1..30}; do
             if timeout 1 plymouth --ping; then break; fi
