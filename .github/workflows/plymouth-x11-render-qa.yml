@@ -47,13 +47,16 @@ jobs:
           grep -Eq '^SigLevel[[:space:]]*=[[:space:]]*Required([[:space:]]|$)' /etc/pacman.conf
           pacman-key --init
           pacman-key --populate archlinux
-          pacman -Syu --noconfirm plymouth xorg-server-xvfb xorg-xauth xorg-xdpyinfo imagemagick
+          pacman -Syu --noconfirm plymouth gtk3 xorg-server-xvfb xorg-xauth xorg-xdpyinfo imagemagick
           test "$(pacman -Q plymouth)" = 'plymouth 26.134.222-3'
           pacman -Qii plymouth | grep -Eq '^Validated By[[:space:]]*:[[:space:]]*.*Signature'
           test -f /usr/lib/plymouth/renderers/x11.so
+          ldd /usr/lib/plymouth/renderers/x11.so | tee /tmp/x11-library-check.txt
+          if grep -F 'not found' /tmp/x11-library-check.txt; then exit 1; fi
           test -f /usr/lib/plymouth/two-step.so
           grep -Fx 'ModuleName=two-step' /usr/share/plymouth/themes/spinner/spinner.plymouth
           plymouth-set-default-theme spinner
+          test "$(plymouth-set-default-theme)" = spinner
           export DISPLAY=:77
           export XAUTHORITY=/tmp/plymouth-qa.Xauthority
           install -m600 /dev/null "$XAUTHORITY"
