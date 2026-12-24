@@ -1,0 +1,202 @@
+name: Secure UEFI synthetic Arch guest boot QA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/uki-secure-guest-qa.yml'
+
+# Public standard hosted runner, no repository/secret access and no checkout.
+permissions: {}
+concurrency:
+  group: uki-secure-guest-qa
+  cancel-in-progress: false
+
+jobs:
+  secure-guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - name: Install official pinned cosign verifier
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4, cosign 3.1.5
+      - name: Verify pinned Arch-project image signature and digest
+        shell: bash
+        env:
+          ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+        run: |
+          set -euo pipefail
+          cosign version
+          cosign verify "$ARCH_IMAGE" \
+            --certificate-identity-regexp '^https://gitlab\.archlinux\.org/archlinux/archlinux-docker//\.gitlab-ci\.yml@refs/tags/v20261220\.0\.641360$' \
+            --certificate-oidc-issuer https://gitlab.archlinux.org
+          docker pull --platform linux/amd64 "$ARCH_IMAGE"
+          docker image inspect "$ARCH_IMAGE" --format '{{json .RepoDigests}} {{.Architecture}} {{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}'
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{.Architecture}}')" = amd64
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = '20261220.0.641360'
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = d9f7a01562208910488140c54ffe402c3e7a231e
+      - name: Install official hosted-runner VM tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o Acquire::Retries=2
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf swtpm swtpm-tools python3-virt-firmware dosfstools mtools
+          qemu-system-x86_64 --version
+          swtpm --version
+          test -f /usr/share/OVMF/OVMF_CODE_4M.secboot.fd
+          test -f /usr/share/OVMF/OVMF_VARS_4M.fd
+          test "$(df --output=avail -k "$RUNNER_TEMP" | tail -1)" -gt 12582912
+      - name: Build signed disposable guest disks
+        shell: bash
+        env:
+          ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/uki-guest-qa"
+          install -d -m700 "$out"
+          # No host volumes, ports, devices, private input, or credentials.
+          cid=$(docker create --pull=never --platform linux/amd64 --cpus=2 --memory=5g --pids-limit=512 --security-opt=no-new-privileges -e LC_ALL=C.UTF-8 -i "$ARCH_IMAGE" /usr/bin/bash -seuo pipefail)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          docker start -a -i "$cid" <<'ARCH_QA'
+          set -euo pipefail
+          umask 077
+          grep -Eq '^SigLevel[[:space:]]*=[[:space:]]*Required([[:space:]]|$)' /etc/pacman.conf
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm linux mkinitcpio plymouth systemd-ukify sbsigntools openssl e2fsprogs tpm2-tools
+          for pkg in linux mkinitcpio plymouth systemd systemd-libs systemd-sysvcompat systemd-ukify; do
+            pacman -Qii "$pkg" | grep -Eq '^Validated By[[:space:]]*:[[:space:]]*.*Signature'
+            pacman -Q "$pkg"
+          done
+          test "$(pacman -Q systemd)" = 'systemd 263-1'
+          test "$(pacman -Q systemd-ukify)" = 'systemd-ukify 263-1'
+          test "$(pacman -Q mkinitcpio)" = 'mkinitcpio 42.2-1'
+          test "$(pacman -Q plymouth)" = 'plymouth 26.134.222-3'
+          plymouth-set-default-theme bgrt
+          work=$(mktemp -d)
+          install -d -m700 /tmp/qa-out
+          cat > "$work/mkinitcpio.conf" <<'CONF'
+          MODULES=(virtio_pci virtio_blk ext4 tpm_tis)
+          BINARIES=()
+          FILES=()
+          HOOKS=(base systemd modconf kms keyboard sd-vconsole plymouth block filesystems fsck)
+          COMPRESSION="zstd"
+          CONF
+          mapfile -t kvers < <(for p in /usr/lib/modules/*/pkgbase; do
+            if test "$(cat "$p")" = linux; then basename "$(dirname "$p")"; fi
+          done)
+          test "${#kvers[@]}" = 1
+          kver="${kvers[0]}"
+          mkinitcpio -c "$work/mkinitcpio.conf" -k "$kver" -g "$work/initramfs.img"
+          lsinitcpio -l "$work/initramfs.img" > "$work/initramfs.list"
+          for entry in usr/lib/systemd/systemd usr/lib/systemd/system/systemd-tpm2-setup-early.service usr/bin/plymouthd usr/share/plymouth/themes/bgrt/bgrt.plymouth; do
+            grep -Fx "$entry" "$work/initramfs.list"
+          done
+          mkdir "$work/unpacked"
+          (cd "$work/unpacked" && lsinitcpio -x "$work/initramfs.img")
+          cmp /usr/lib/systemd/systemd "$work/unpacked/usr/lib/systemd/systemd"
+          # Disposable QA-only trust material; private key never leaves this container.
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Disposable synthetic secure guest QA/' \
+            -keyout "$work/test.key" -out /tmp/qa-out/test.crt >/dev/null 2>&1
+          ukify build --linux="/usr/lib/modules/$kver/vmlinuz" --initrd="$work/initramfs.img" \
+            --cmdline='root=LABEL=qa-root rw quiet splash console=tty0 console=ttyS0,115200' --uname="$kver" \
+            --secureboot-private-key="$work/test.key" --secureboot-certificate=/tmp/qa-out/test.crt \
+            --signtool=sbsign --output=/tmp/qa-out/BOOTX64.EFI
+          sbverify --cert /tmp/qa-out/test.crt /tmp/qa-out/BOOTX64.EFI
+          # Everything below is synthetic, initialized from the signed container packages.
+          root="$work/root"
+          install -d "$root"/{usr,etc,var,tmp,run,dev,proc,sys,boot,home,root}
+          chmod 1777 "$root/tmp"
+          cp -a /usr/. "$root/usr/"
+          (cd /etc && tar --exclude='./pacman.d/gnupg' --exclude='./machine-id' --exclude='./resolv.conf' --exclude='./hosts' --exclude='./hostname' -cf - .) | (cd "$root/etc" && tar -xf -)
+          ln -s usr/bin "$root/bin"
+          ln -s usr/bin "$root/sbin"
+          ln -s usr/lib "$root/lib"
+          ln -s usr/lib "$root/lib64"
+          : > "$root/etc/machine-id"
+          printf 'qa-guest\n' > "$root/etc/hostname"
+          printf 'LABEL=qa-root / ext4 defaults 0 1\n' > "$root/etc/fstab"
+          install -d "$root/etc/systemd/system/multi-user.target.wants" "$root/usr/local/lib"
+          cat > "$root/etc/systemd/system/qa-boot-report.service" <<'UNIT'
+          [Unit]
+          Description=Synthetic secure guest QA report
+          After=systemd-tpm2-setup.service systemd-pcrproduct.service
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/bin/bash /usr/local/lib/qa-boot-report.sh
+          StandardOutput=journal+console
+          StandardError=journal+console
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          ln -s ../qa-boot-report.service "$root/etc/systemd/system/multi-user.target.wants/qa-boot-report.service"
+          cat > "$root/usr/local/lib/qa-boot-report.sh" <<'GUEST'
+          set -euo pipefail
+          exec >/dev/ttyS0 2>&1
+          report_rc=0
+          trap 'report_rc=$?; echo "QA_GUEST_EXIT=$report_rc"; systemctl poweroff --no-block || true' EXIT
+          echo 'QA_GUEST_START'
+          /usr/lib/systemd/systemd --version
+          bootctl status --no-pager
+          bootctl status --no-pager | grep -Eq 'Secure Boot:[[:space:]]+enabled'
+          bootctl status --no-pager | grep -Eq 'TPM2 Support:[[:space:]]+yes'
+          /usr/lib/systemd/systemd --version | grep -q '^systemd 263 '
+          echo 'QA_SECURE_BOOT_AND_TPM_PRESENT'
+          for unit in systemd-tpm2-setup-early.service systemd-tpm2-setup.service systemd-pcrproduct.service; do
+            echo "QA_UNIT=$unit"
+            journalctl -b --no-pager -u "$unit" | tail -35
+            systemctl show "$unit" -p ActiveState -p Result -p ExecMainStatus -p ExecMainStartTimestamp --no-pager
+          done
+          test "$(systemctl show -p Result --value systemd-pcrproduct.service)" = success
+          test "$(systemctl show -p ExecMainStatus --value systemd-pcrproduct.service)" = 0
+          test -n "$(systemctl show -p ExecMainStartTimestamp --value systemd-pcrproduct.service)"
+          echo 'QA_HARDWARE_MEASUREMENT_SERVICE_PASS'
+          echo 'QA_LOGIN_MEASUREMENT_NOT_TESTED'
+          GUEST
+          chmod 755 "$root/usr/local/lib/qa-boot-report.sh"
+          chmod 644 "$root/etc/systemd/system/qa-boot-report.service"
+          # No host disk or mount is touched by mkfs: this is a regular file.
+          mib=$(du -sm "$root" | cut -f1)
+          size=$((mib + 1536))
+          test "$size" -lt 10000
+          truncate -s "${size}M" /tmp/qa-out/root.img
+          mkfs.ext4 -F -L qa-root -d "$root" /tmp/qa-out/root.img
+          e2fsck -fn /tmp/qa-out/root.img
+          sha256sum /tmp/qa-out/BOOTX64.EFI
+          echo 'Synthetic root and UKI built; no host files or private signing key in output.'
+          ARCH_QA
+          # These are temporary runner-local files only, not public workflow artifacts.
+          docker cp "$cid:/tmp/qa-out/." "$out/"
+          test -f "$out/BOOTX64.EFI" && test -f "$out/root.img" && test -f "$out/test.crt"
+          test "$(find "$out" -maxdepth 1 -type f | wc -l)" = 3
+          chmod 600 "$out/"*
+      - name: Boot only disposable guest under Secure Boot and virtual TPM
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/uki-guest-qa"
+          # Ordinary secure-boot-enabled virtual firmware, using only disposable guest certificate.
+          virt-fw-vars --input /usr/share/OVMF/OVMF_VARS_4M.fd --output vars.fd --enroll-cert test.crt --secure-boot
+          truncate -s 256M esp.img
+          mkfs.vfat esp.img
+          mmd -i esp.img ::/EFI ::/EFI/BOOT
+          mcopy -i esp.img BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+          install -d -m700 tpm-state
+          swtpm socket --tpm2 --tpmstate dir=tpm-state --ctrl type=unixio,path="$PWD/tpm.sock" --pid file="$PWD/tpm.pid" --daemon
+          trap 'if test -f tpm.pid; then kill "$(cat tpm.pid)" 2>/dev/null || true; fi' EXIT
+          timeout 240 qemu-system-x86_64 -no-user-config -nodefaults -machine q35,smm=on -accel tcg,thread=multi -cpu max -smp 2 -m 2048 \
+            -global driver=cfi.pflash01,property=secure,value=on \
+            -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
+            -drive if=pflash,format=raw,file=vars.fd \
+            -drive if=none,id=esp,format=raw,file=esp.img,readonly=on -device virtio-blk-pci,drive=esp,bootindex=1 \
+            -drive if=none,id=root,format=raw,file=root.img -device virtio-blk-pci,drive=root,bootindex=2 \
+            -chardev socket,id=chrtpm,path="$PWD/tpm.sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0 \
+            -device virtio-vga -display none -nic none -serial file:guest.log -monitor none -no-reboot || rc=$?
+          cat guest.log
+          test "${rc:-0}" = 0
+          grep -Fx 'QA_GUEST_START' guest.log
+          grep -Fx 'QA_SECURE_BOOT_AND_TPM_PRESENT' guest.log
+          grep -Fx 'QA_HARDWARE_MEASUREMENT_SERVICE_PASS' guest.log
+          grep -Fx 'QA_GUEST_EXIT=0' guest.log
+          echo 'PASS: actual isolated guest boot, secure boot and hardware measurement service.'
+          echo 'NOT TESTED: login measurement, actual physical hardware, Aurora rendering during boot.'
