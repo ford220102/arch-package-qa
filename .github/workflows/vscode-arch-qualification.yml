@@ -1,0 +1,302 @@
+name: VS Code Arch packaging metadata qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/vscode-arch-qualification.yml]
+permissions: {}
+concurrency:
+  group: stock-vscode-arch-qualification
+  cancel-in-progress: false
+jobs:
+  signed-public-package-qa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+    steps:
+      - name: Check ephemeral public runner capacity
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "${RUNNER_TEMP}" /var/lib/docker
+          free -h
+          test "$(df -Pk "${RUNNER_TEMP}" | awk 'END{print $4}')" -ge 9437184
+          test "$(df -Pk /var/lib/docker | awk 'END{print $4}')" -ge 9437184
+          test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 8388608
+          command -v docker
+      - name: Install official pinned cosign verifier
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+      - name: Verify the exact official Arch-project image
+        shell: bash
+        run: |
+          set -euo pipefail
+          cosign verify "$ARCH_IMAGE" \
+            --certificate-identity-regexp '^https://gitlab\.archlinux\.org/archlinux/archlinux-docker//\.gitlab-ci\.yml@refs/tags/v20261220\.0\.641360$' \
+            --certificate-oidc-issuer https://gitlab.archlinux.org
+          docker pull --platform linux/amd64 "$ARCH_IMAGE"
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{.Architecture}}')" = amd64
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = 20261220.0.641360
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = d9f7a01562208910488140c54ffe402c3e7a231e
+      - name: Verify public source and recipes, then build/test offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker rm -f arch-vscode-provision >/dev/null 2>&1 || true
+            docker image rm arch-vscode-provisioned:local >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          # Public downloads only; no checkout, proprietary host files, host mounts, ports or secrets.
+          docker run --name arch-vscode-provision --pull=never --platform linux/amd64 \
+            --cpus=3 --memory=6g --pids-limit=1024 --security-opt=no-new-privileges \
+            -e LC_ALL=C.UTF-8 -i "$ARCH_IMAGE" /usr/bin/bash -seuo pipefail <<'PROVISION'
+          umask 077
+          pacman-conf SigLevel | tee /tmp/signature-policy.txt
+          grep -q Required /tmp/signature-policy.txt
+          if grep -Eq 'Never|TrustAll' /tmp/signature-policy.txt; then exit 1; fi
+          pacman-key --init
+          pacman-key --populate archlinux
+          # Normal complete signed rolling-release transaction, includes both recipe dependency sets.
+          pkgs=(libxkbfile gnupg gtk3 libsecret nss gcc-libs libgcc libstdc++
+                libnotify libxss glibc lsof shared-mime-info xdg-utils alsa-lib
+                python git curl ca-certificates binutils libarchive zstd base-devel fakeroot)
+          pacman -Syu --noconfirm --needed "${pkgs[@]}"
+          pacman -T "${pkgs[@]}"
+          pacman -Q "${pkgs[@]}" archlinux-keyring base-devel fakeroot
+          useradd --create-home --shell /bin/bash qabuilder
+          work=/home/qabuilder/public-qa
+          install -d -o qabuilder -g qabuilder -m755 "$work" "$work/old" "$work/new"
+          runuser -u qabuilder -- env HOME=/home/qabuilder LC_ALL=C.UTF-8 bash -seuo pipefail <<'FETCH'
+          work=/home/qabuilder/public-qa
+          cd "$work"
+          test "$(id -u)" != 0
+          umask 077
+          # Microsoft's published signing key: verify independently against pinned fingerprint.
+          # https://learn.microsoft.com/en-us/linux/packages
+          # https://code.visualstudio.com/docs/setup/linux
+          mkdir metadata metadata/gnupg
+          chmod 700 metadata/gnupg
+          curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 30 \
+            https://packages.microsoft.com/keys/microsoft.asc -o metadata/microsoft.asc
+          fpr=$(gpg --homedir "$work/metadata/gnupg" --batch --show-keys --with-colons metadata/microsoft.asc | awk -F: '$1=="fpr"{print $10;exit}')
+          test "$fpr" = BC528686B50D79E339D3721CEB3E94ADBE1229CF
+          gpg --homedir "$work/metadata/gnupg" --batch --dearmor -o metadata/microsoft.gpg metadata/microsoft.asc
+          curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 30 \
+            https://packages.microsoft.com/repos/code/dists/stable/InRelease -o metadata/InRelease
+          gpgv --keyring "$work/metadata/microsoft.gpg" --status-fd 1 metadata/InRelease 2>&1 | tee metadata/signature.log
+          grep -F '[GNUPG:] VALIDSIG BC528686B50D79E339D3721CEB3E94ADBE1229CF ' metadata/signature.log
+          # Pin the previously independently authenticated official signed index; do not silently substitute.
+          python - <<'INDEX'
+          from pathlib import Path
+          p=Path("metadata/InRelease")
+          text=p.read_text()
+          section=text.split("\nSHA256:\n",1)[1]
+          digest,size,path=next(line.split() for line in section.splitlines()
+                                if line.startswith(" ") and line.split()[-1]=="main/binary-amd64/Packages.gz")
+          assert digest=="0b04554521104dd8bf7d16d44e62c7677ed6545476fd4cf92795281623d78317"
+          assert int(size)==30836
+          print("SIGNED_MICROSOFT_INDEX_SHA256",digest,"bytes",size)
+          INDEX
+          curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 30 \
+            https://packages.microsoft.com/repos/code/dists/stable/main/binary-amd64/Packages.gz -o metadata/Packages.gz
+          printf '%s  %s\n' 0b04554521104dd8bf7d16d44e62c7677ed6545476fd4cf92795281623d78317 metadata/Packages.gz | sha256sum -c
+          python - <<'DEB'
+          import gzip
+          from pathlib import Path
+          matches=[]
+          for stanza in gzip.open("metadata/Packages.gz","rt").read().split("\n\n"):
+              values=dict(line.split(": ",1) for line in stanza.splitlines()
+                          if ": " in line and not line.startswith(" "))
+              if values.get("Package")=="code" and values.get("Version")=="1.151.1-1797643246" and values.get("Architecture")=="amd64":
+                  matches.append(values)
+          assert len(matches)==1
+          v=matches[0]
+          assert v["SHA256"]=="a640c30d7111d6d0bddf9e8aa3ebec9a9a541a43d2299453eb75ad77123f7d93"
+          assert v["Size"]=="263101974"
+          assert v["Filename"]=="pool/main/c/code/code_1.151.1-1797643246_amd64.deb"
+          print("SIGNED_VENDOR_PACKAGE",v["Version"],v["Architecture"],v["Size"],v["SHA256"])
+          DEB
+          # Normal upstream AUR recipe source URI; official signed index authenticates these exact bytes.
+          curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 240 \
+            https://update.code.visualstudio.com/1.151.1/linux-deb-x64/stable -o code_1.151.1_amd64.deb
+          test "$(stat -c %s code_1.151.1_amd64.deb)" = 263101974
+          printf '%s  %s\n' a640c30d7111d6d0bddf9e8aa3ebec9a9a541a43d2299453eb75ad77123f7d93 code_1.151.1_amd64.deb | sha256sum -c
+          # Fetch public AUR recipe history; do not execute PKGBUILD until exact text hashes match.
+          git clone --no-checkout https://aur.archlinux.org/visual-studio-code-bin.git aur
+          git -C aur fsck --full
+          oldrev=c3482224be23e2884c3fe5e72553c32373f415d8
+          newrev=$(git -C aur rev-parse HEAD)
+          git -C aur cat-file -e "$oldrev^{commit}"
+          for file in PKGBUILD .SRCINFO visual-studio-code-bin.install visual-studio-code-bin.sh; do
+            git -C aur show "$oldrev:$file" > "old/$file"
+            git -C aur show "$newrev:$file" > "new/$file"
+          done
+          printf '%s  %s\n' \
+            901db3bb6779cf52eed04d0fb7e994d3c84666981cd0645c3b59379d52433133 new/PKGBUILD \
+            c41358ac06b49fb9a2f3ec4e2a7ff920e7c413c06fc49e2f922612bb451d6aee new/.SRCINFO \
+            c910a24270895767939b23194673d76641432aa107e6e81ca8ad6f7a8fc6e9b7 new/visual-studio-code-bin.install \
+            bd0d9edf69283ebdf4e73e0a7b168d2fcf50acbd01f63674cad93ed4fe42fdad new/visual-studio-code-bin.sh \
+            | sha256sum -c
+          # Fail unless the actual original public recipe matches exactly the reviewed candidate delta.
+          sed -e 's/^pkgrel=1$/pkgrel=2/' -e 's/ gcc-libs / libgcc libstdc++ /' old/PKGBUILD > expected-new.PKGBUILD
+          cmp expected-new.PKGBUILD new/PKGBUILD
+          cmp old/visual-studio-code-bin.install new/visual-studio-code-bin.install
+          cmp old/visual-studio-code-bin.sh new/visual-studio-code-bin.sh
+          printf 'AUR_REVISIONS old=%s new=%s\n' "$oldrev" "$newrev"
+          for variant in old new; do
+            ln -s "$work/code_1.151.1_amd64.deb" "$variant/code_1.151.1_amd64.deb"
+            (
+              cd "$variant"
+              bash -n PKGBUILD
+              bash -n visual-studio-code-bin.install
+              bash -n visual-studio-code-bin.sh
+              makepkg --printsrcinfo > actual.SRCINFO
+              cmp .SRCINFO actual.SRCINFO
+              makepkg --verifysource --noconfirm
+            )
+          done
+          FETCH
+          # No code binary is uploaded; the image stays on the disposable hosted runner.
+          pacman -Scc --noconfirm
+          PROVISION
+          docker commit arch-vscode-provision arch-vscode-provisioned:local >/dev/null
+          docker rm arch-vscode-provision
+          df -h /var/lib/docker
+          test "$(df -Pk /var/lib/docker | awk 'END{print $4}')" -ge 6291456
+          docker run --rm --pull=never --network none \
+            --cpus=3 --memory=8g --pids-limit=1024 --security-opt=no-new-privileges \
+            -e LC_ALL=C.UTF-8 -i arch-vscode-provisioned:local /usr/bin/bash -seuo pipefail <<'OFFLINE'
+          umask 077
+          cat /proc/net/dev
+          test "$(ls /sys/class/net | wc -l)" -eq 1
+          test -e /sys/class/net/lo
+          pacman-conf SigLevel | tee /tmp/signature-policy.txt
+          grep -q Required /tmp/signature-policy.txt
+          if grep -Eq 'Never|TrustAll' /tmp/signature-policy.txt; then exit 1; fi
+          work=/home/qabuilder/public-qa
+          # One-day ephemeral local build-signing key; never leaves this offline disposable container.
+          runuser -u qabuilder -- env HOME=/home/qabuilder LC_ALL=C.UTF-8 bash -seuo pipefail <<'KEY'
+          test "$(id -u)" != 0
+          gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key 'Arch QA ephemeral CI build <qa@example.invalid>' ed25519 sign 1d
+          fpr=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1=="fpr"{print $10;exit}')
+          test "${#fpr}" = 40
+          printf '%s\n' "$fpr" > /home/qabuilder/public-qa/ci-key-fingerprint.txt
+          gpg --batch --export "$fpr" > /home/qabuilder/public-qa/ci-key.pub
+          KEY
+          fpr=$(cat "$work/ci-key-fingerprint.txt")
+          [[ "$fpr" =~ ^[A-F0-9]{40}$ ]]
+          pacman-key --add "$work/ci-key.pub"
+          pacman-key --lsign-key "$fpr"
+          # Limit compression to one worker. Do not modify recipes or skip normal dependency/source checks.
+          cp /etc/makepkg.conf "$work/makepkg.conf"
+          printf '\nCOMPRESSZST=(zstd -c -T1 -10 -)\n' >> "$work/makepkg.conf"
+          runuser -u qabuilder -- env HOME=/home/qabuilder LC_ALL=C.UTF-8 bash -seuo pipefail <<'BUILD'
+          work=/home/qabuilder/public-qa
+          fpr=$(cat "$work/ci-key-fingerprint.txt")
+          test "$(id -u)" != 0
+          for variant in old new; do
+            cd "$work/$variant"
+            test "$(df -Pk . | awk 'END{print $4}')" -ge 3145728
+            makepkg --config "$work/makepkg.conf" --cleanbuild --clean --check --sign --key "$fpr" --noconfirm
+          done
+          BUILD
+          old="$work/old/visual-studio-code-bin-1.151.1-1-x86_64.pkg.tar.zst"
+          new="$work/new/visual-studio-code-bin-1.151.1-2-x86_64.pkg.tar.zst"
+          for pkg in "$old" "$new"; do
+            test -f "$pkg" && test -f "$pkg.sig"
+            pacman-key --verify "$pkg.sig" "$pkg"
+            pacman -Qp "$pkg"
+            sha256sum "$pkg"
+          done
+          # Compare complete installed payload manifest without printing proprietary file contents or names.
+          # Exclude only generated .PKGINFO/.BUILDINFO/.MTREE; .INSTALL remains part of comparison.
+          CANDIDATE_OLD="$old" CANDIDATE_NEW="$new" python - <<'MANIFEST'
+          import hashlib, json, os, subprocess, tarfile
+          from collections import Counter
+          def collect(path):
+              proc=subprocess.Popen(["zstd","-dc",path],stdout=subprocess.PIPE)
+              payload={}
+              info={}
+              try:
+                  with tarfile.open(fileobj=proc.stdout,mode="r|") as tf:
+                      for m in tf:
+                          name=m.name.removeprefix("./")
+                          if name==".PKGINFO":
+                              raw=tf.extractfile(m).read().decode()
+                              for line in raw.splitlines():
+                                  if " = " in line and not line.startswith("#"):
+                                      k,v=line.split(" = ",1)
+                                      info.setdefault(k,[]).append(v)
+                              continue
+                          if name in {".BUILDINFO",".MTREE"}:
+                              continue
+                          h=None
+                          if m.isfile():
+                              obj=tf.extractfile(m)
+                              dig=hashlib.sha256()
+                              while chunk:=obj.read(1<<20):
+                                  dig.update(chunk)
+                              h=dig.hexdigest()
+                          assert name not in payload
+                          payload[name]=(m.type.decode("ascii"),m.mode,m.uid,m.gid,m.size,m.linkname,h)
+              finally:
+                  # Consume any remaining tar padding before closing the decoder pipe.
+                  while proc.stdout.read(1<<20):
+                      pass
+                  proc.stdout.close()
+                  assert proc.wait()==0
+              assert info and payload
+              return payload,info
+          old,oi=collect(os.environ["CANDIDATE_OLD"])
+          new,ni=collect(os.environ["CANDIDATE_NEW"])
+          assert oi["pkgver"]==["1.151.1-1"] and ni["pkgver"]==["1.151.1-2"]
+          od=Counter(oi["depend"]); nd=Counter(ni["depend"])
+          assert od-nd==Counter({"gcc-libs":1})
+          assert nd-od==Counter({"libgcc":1,"libstdc++":1})
+          omit={"pkgver","depend","builddate"}
+          assert {k:sorted(v) for k,v in oi.items() if k not in omit}=={k:sorted(v) for k,v in ni.items() if k not in omit}
+          mismatch=sum(old.get(k)!=new.get(k) for k in old.keys()|new.keys())
+          print("PAYLOAD_ENTRY_COUNTS",len(old),len(new),"MISMATCHES",mismatch)
+          print("PAYLOAD_TYPE_COUNTS",dict(Counter(v[0] for v in old.values())))
+          assert mismatch==0
+          digest=hashlib.sha256(json.dumps(old,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+          print("EQUAL_COMPLETE_PAYLOAD_MANIFEST_SHA256",digest)
+          print("PKGINFO_DELTA_VERIFIED pkgrel 1->2; dependency gcc-libs->libgcc,libstdc++")
+          MANIFEST
+          # Disposable account and profile; normal CLI version smoke only, no sandbox override.
+          useradd --create-home --shell /bin/bash qaexercise
+          install -d -o qaexercise -g qaexercise -m700 /home/qaexercise/user-data /home/qaexercise/extensions
+          cli_failures=0
+          smoke() {
+            local expected="$1"
+            pacman -Q visual-studio-code-bin | grep -Fx "visual-studio-code-bin $expected"
+            pacman -Qi visual-studio-code-bin | grep -Eq '^Validated By[[:space:]]*:[[:space:]]*.*Signature'
+            pacman -Qk visual-studio-code-bin
+            # This starts only the normal non-root CLI with empty synthetic profile/network disabled.
+            if timeout 30 runuser -u qaexercise -- env -i HOME=/home/qaexercise PATH=/usr/bin:/bin LC_ALL=C.UTF-8 \
+                /usr/bin/code --user-data-dir=/home/qaexercise/user-data --extensions-dir=/home/qaexercise/extensions --version \
+                | tee /tmp/code-version.txt \
+              && grep -Fx '1.151.1' /tmp/code-version.txt \
+              && grep -Fx 'x64' /tmp/code-version.txt; then
+              printf 'NORMAL_NONROOT_CLI_PASS %s\n' "$expected"
+            else
+              printf 'NORMAL_NONROOT_CLI_FAIL %s; no sandbox workaround attempted\n' "$expected"
+              cli_failures=$((cli_failures+1))
+            fi
+          }
+          # Actual ephemeral install, upgrade, and rollback. Never install to the physical host.
+          pacman -U --noconfirm "$old"
+          smoke 1.151.1-1
+          pacman -U --noconfirm "$new"
+          pacman -T libxkbfile gnupg gtk3 libsecret nss libgcc libstdc++ libnotify libxss glibc lsof shared-mime-info xdg-utils alsa-lib
+          pacman -Qo /usr/lib/libgcc_s.so.1 /usr/lib/libstdc++.so.6
+          smoke 1.151.1-2
+          pacman -U --noconfirm "$old"
+          smoke 1.151.1-1
+          echo 'PASS: signed candidate build, payload/metadata equivalence, old/new/old isolated package rollback'
+          test "$cli_failures" -eq 0
+          echo 'PASS: normal isolated non-root CLI on all three installation stages'
+          echo 'NOT TESTED: live GUI/Wayland, personal extensions/profiles, physical installation.'
+          OFFLINE
+          # No binary, source archive, signature key, proprietary payload, or artifacts uploaded.
