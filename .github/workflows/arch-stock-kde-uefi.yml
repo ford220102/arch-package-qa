@@ -1,4 +1,4 @@
-name: Stock Arch KDE Wayland-greeter diagnostic
+name: Stock Arch KDE Wayland early-helper journal diagnostic
 on:
   workflow_dispatch:
   push:
@@ -143,6 +143,45 @@ jobs:
           echo STOCK_UEFI_BOOT_CONFIRMED
           systemctl is-active sddm.service
           echo STOCK_SDDM_ACTIVE
+          # SDDM's WaylandHelper logs directly to journald from the unprivileged
+          # greeter session scope. -u sddm.service alone misses those messages.
+          # Resolve exact installed package executables; never inspect process
+          # environment, Xauthority, socket contents, core contents or input.
+          graphics_log_exes=()
+          for basename in sddm-helper sddm-helper-start-wayland sddm-greeter-qt6; do
+            mapfile -t candidates < <(pacman -Qlq sddm | awk -F / -v basename="$basename" '$NF==basename')
+            if (( ${#candidates[@]} != 1 )) || ! test -x "${candidates[0]:-}"; then
+              echo "STOCK_DIAGNOSTIC_EXECUTABLE_NOT_RESOLVED $basename"
+              continue
+            fi
+            exe="$(realpath -- "${candidates[0]}")"
+            pacman -Qo "$exe" || true
+            printf 'STOCK_DIAGNOSTIC_EXECUTABLE %s\n' "$exe"
+            graphics_log_exes+=("$exe")
+          done
+          if exe="$(command -v kwin_wayland)" && test -x "$exe"; then
+            exe="$(realpath -- "$exe")"
+            pacman -Qo "$exe" || true
+            printf 'STOCK_DIAGNOSTIC_EXECUTABLE %s\n' "$exe"
+            graphics_log_exes+=("$exe")
+          fi
+          graphics_journal() {
+            echo "--- GRAPHICS_JOURNAL $1 ---"
+            date --iso-8601=seconds
+            # Trusted package executable identity is stronger than truncatable comm.
+            # short-precise includes timestamps and message text, not full metadata.
+            for exe in "${graphics_log_exes[@]}"; do
+              printf '%s\n' "--- journal _EXE=$exe ---"
+              journalctl -b --no-pager -o short-precise "_EXE=$exe" -n 80 || true
+              if command -v coredumpctl >/dev/null; then
+                coredumpctl --no-pager list "$exe" || true
+              fi
+            done
+            # Fallback for rapidly exited children and programs with truncated comm.
+            journalctl -b --no-pager -o short-precise _COMM=sddm-helper-sta -n 80 || true
+            journalctl -b --no-pager -o short-precise _COMM=sddm-greeter-qt -n 80 || true
+            journalctl -b --no-pager -o short-precise -u sddm.service -n 80 || true
+          }
           # Confirm that this test actually reaches an unprivileged Wayland
           # greeter, not X11 fallback or a stale journal marker.
           greeter_wayland_ready() {
@@ -158,7 +197,19 @@ jobs:
             return 1
           }
           # Poll ordinary SDDM readiness before the user session test.
+          # Capture diagnostics even if the helper exits before readiness.
+          previous_early_pids=''
+          early_diagnostic_count=0
           for attempt in $(seq 1 50); do
+            early_pids="$(ps -u sddm -o pid=,comm= | awk '$2 ~ /^(sddm-helper|sddm-greeter|kwin_wayland)/ {print $1 ":" $2}')"
+            if [[ "$early_pids" != "$previous_early_pids" || "$attempt" == 1 ]]; then
+              printf 'EARLY_GREETER_PROCESS_TRANSITION attempt=%s\n%s\n' "$attempt" "$early_pids"
+              if (( early_diagnostic_count < 4 )); then
+                graphics_journal "early_transition_$attempt"
+                early_diagnostic_count=$((early_diagnostic_count+1))
+              fi
+              previous_early_pids="$early_pids"
+            fi
             if systemctl is-active --quiet sddm.service \
               && greeter_wayland_ready \
               && ps -u sddm -o comm= | grep -Eq '^sddm-greeter' \
@@ -168,6 +219,8 @@ jobs:
             fi
             sleep 2
           done
+          # Even a child that starts and exits entirely between polls leaves journal records.
+          graphics_journal readiness_complete_or_failed
           echo '--- SDDM process status ---'
           systemctl show sddm.service -p ActiveState -p SubState -p MainPID -p NRestarts
           echo '--- Active virtual terminal and graphics devices ---'
@@ -202,23 +255,22 @@ jobs:
             echo STOCK_WAYLAND_GREETER_SESSION_READY
             echo STOCK_GREETER_CAPTURE_READY
           else
+            # Final journal snapshot was taken immediately before this gate.
             echo STOCK_GREETER_READINESS_FAIL
             echo STOCK_OBSERVATION_END
             exit 1
           fi
           # Actual user session must result from ordinary authenticated SDDM interaction.
           previous_display_pids=''
+          later_diagnostic_count=0
           for attempt in $(seq 1 150); do
             display_pids="$(ps -u sddm -o pid=,comm= | awk '$2 ~ /^(sddm-greeter|kwin_wayland)/ {print $1 ":" $2}')"
             if [[ "$display_pids" != "$previous_display_pids" || "$attempt" == 1 ]]; then
               echo '--- GREETER PROCESS TRANSITION: late diagnostic, no environment or core contents ---'
               printf '%s\n' "$display_pids"
-              journalctl -b --no-pager -u sddm.service -n 40 || true
-              journalctl -b --no-pager _COMM=sddm-greeter-qt -n 40 || true
-              journalctl -b --no-pager _COMM=kwin_wayland -n 40 || true
-              if command -v coredumpctl >/dev/null; then
-                coredumpctl --no-pager list /usr/bin/sddm-greeter-qt6 || true
-                coredumpctl --no-pager list /usr/bin/kwin_wayland || true
+              if (( later_diagnostic_count < 4 )); then
+                graphics_journal "later_transition_$attempt"
+                later_diagnostic_count=$((later_diagnostic_count+1))
               fi
               previous_display_pids="$display_pids"
             fi
@@ -255,6 +307,7 @@ jobs:
             done < <(loginctl list-sessions --no-legend)
             sleep 2
           done
+          graphics_journal before_authenticated_session_fail
           echo STOCK_AUTHENTICATED_KDE_WAYLAND_FAIL
           journalctl -b --no-pager -u sddm.service -n 100
           echo STOCK_OBSERVATION_END
@@ -589,6 +642,7 @@ jobs:
           path: ${{ runner.temp }}/stock-kde-uefi-captures/
           if-no-files-found: warn
           retention-days: 1
+
 
 
 
