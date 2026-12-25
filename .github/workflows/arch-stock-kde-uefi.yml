@@ -538,7 +538,16 @@ jobs:
                 id="$(sed -nE "s/^User:[[:space:]]*([0-9]+)[[:space:]]+Group:[[:space:]]*([0-9]+).*/\1 \2/p" <<< "$inode")"
                 [[ "$mode" =~ ^[0-7]+$ && "$expected_mode" =~ ^[0-7]+$ ]]
                 test "$id" = "$expected_uid $expected_gid"
-                test "$((8#$mode))" -eq "$((8#$expected_mode))"
+                if [[ "$path" == / ]]; then
+                  # Docker root may be 0555 while mke2fs creates the fresh ext4 root as 0755.
+                  # Only this specific root-owner normalization is allowed; no broad mode exceptions.
+                  test "$id" = "0 0"
+                  [[ "$((8#$expected_mode))" -eq "$((8#555))" || "$((8#$expected_mode))" -eq "$((8#755))" ]]
+                  test "$((8#$mode))" -eq "$((8#755))"
+                  printf "STOCK_ROOT_MODE_NORMALIZED source=%s ext4=%s\n" "$expected_mode" "$mode" >&2
+                else
+                  test "$((8#$mode))" -eq "$((8#$expected_mode))"
+                fi
               done < /tmp/stock-prepack.tsv
               echo STOCK_POSTPACK_INODE_METADATA_PASS >&2
               gzip -1c /tmp/stock.img
