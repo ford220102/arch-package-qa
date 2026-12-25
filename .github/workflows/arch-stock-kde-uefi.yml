@@ -1,4 +1,4 @@
-name: Stock Arch KDE headless QMP display diagnostic
+name: Stock Arch KDE Wayland-greeter diagnostic
 on:
   workflow_dispatch:
   push:
@@ -60,7 +60,7 @@ jobs:
           command -v qemu-system-x86_64
           export CAPTURE_DIR="$RUNNER_TEMP/stock-kde-uefi-captures"
           mkdir -m700 "$CAPTURE_DIR"
-          printf "%s\n" "Diagnostic stock guest only: QEMU headless virtio-vga native QMP PNGs, sampled approximately every four seconds, no video/FPS claims. No credential entry is recorded; visual greeter status requires actual nonblack pixels and password field. No private Aurora assets or real host state." >"$CAPTURE_DIR/README.txt"
+          printf "%s\n" "Diagnostic stock guest only: SDDM Wayland greeter with KWin, QEMU headless virtio-vga native QMP PNGs, sampled approximately every four seconds, no video/FPS claims. No credential entry is recorded; visual greeter status requires actual nonblack pixels and password field. No private Aurora assets or real host state." >"$CAPTURE_DIR/README.txt"
           test -s /usr/share/OVMF/OVMF_CODE_4M.fd
           test -s /usr/share/OVMF/OVMF_VARS_4M.fd
           cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/vars.fd"
@@ -76,7 +76,7 @@ jobs:
           grep -q Required /tmp/signature-policy.txt
           if grep -Eq 'Never|TrustAll' /tmp/signature-policy.txt; then exit 1; fi
           pacman -Syu --noconfirm --needed archlinux-keyring
-          pacman -Syu --noconfirm --needed base linux mkinitcpio systemd plymouth sddm plasma-desktop plasma-workspace kwin wayland mesa xorg-server xorg-server-xwayland konsole
+          pacman -Syu --noconfirm --needed base linux mkinitcpio systemd plymouth sddm plasma-desktop plasma-workspace kwin wayland mesa xorg-server xorg-server-xwayland konsole layer-shell-qt
           pacman -Q linux plymouth sddm plasma-desktop plasma-workspace kwin
           pacman -Qk linux plymouth sddm plasma-desktop plasma-workspace kwin
           # Never auto-login. Normal ephemeral non-administrative account; password not printed.
@@ -98,6 +98,19 @@ jobs:
           pacman -Qo /usr/share/sddm/themes/breeze/Main.qml /usr/share/sddm/themes/breeze/theme.conf
           install -d /etc/sddm.conf.d
           printf '%s\n' '[Theme]' 'Current=breeze' > /etc/sddm.conf.d/10-stock-qa-theme.conf
+          # Wayland-greeter A/B variant: standard KDE compositor setup. This
+          # applies only inside the disposable stock image; no PAM or login changes.
+          # The greeter is itself the login boundary; the KWin flags disable its
+          # redundant desktop lockscreen and global shortcuts, not login auth.
+          test -x /usr/bin/kwin_wayland
+          pacman -Q layer-shell-qt
+          cat >/etc/sddm.conf.d/20-stock-qa-wayland.conf <<'WAYLAND_CONFIG'
+          [General]
+          DisplayServer=wayland
+          GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=layer-shell
+          [Wayland]
+          CompositorCommand=kwin_wayland --drm --no-lockscreen --no-global-shortcuts --locale1
+          WAYLAND_CONFIG
           # No changes to PAM, root access, user authentication or autologin.
 
           systemctl --root=/ enable sddm.service
@@ -130,9 +143,24 @@ jobs:
           echo STOCK_UEFI_BOOT_CONFIRMED
           systemctl is-active sddm.service
           echo STOCK_SDDM_ACTIVE
+          # Confirm that this test actually reaches an unprivileged Wayland
+          # greeter, not X11 fallback or a stale journal marker.
+          greeter_wayland_ready() {
+            pgrep -u sddm -x kwin_wayland >/dev/null || return 1
+            while read -r sid _; do
+              test -n "$sid" || continue
+              test "$(loginctl show-session "$sid" -p Name --value)" = sddm || continue
+              test "$(loginctl show-session "$sid" -p Class --value)" = greeter || continue
+              test "$(loginctl show-session "$sid" -p Type --value)" = wayland || continue
+              test "$(loginctl show-session "$sid" -p Active --value)" = yes || continue
+              return 0
+            done < <(loginctl list-sessions --no-legend)
+            return 1
+          }
           # Poll ordinary SDDM readiness before the user session test.
           for attempt in $(seq 1 50); do
             if systemctl is-active --quiet sddm.service \
+              && greeter_wayland_ready \
               && ps -u sddm -o comm= | grep -Eq '^sddm-greeter' \
               && journalctl -b --no-pager -u sddm.service | grep -Fq 'Greeter session started successfully'; then
               echo STOCK_GREETER_PROCESS_AND_JOURNAL_READY
@@ -168,8 +196,10 @@ jobs:
           # Greeter process and SDDM readiness message are a necessary but insufficient visual gate.
           greeter_journal="$(journalctl -b --no-pager -u sddm.service)"
           if systemctl is-active --quiet sddm.service \
+            && greeter_wayland_ready \
             && ps -u sddm -o comm= | grep -Eq '^sddm-greeter' \
             && grep -Fq 'Greeter session started successfully' <<<"$greeter_journal"; then
+            echo STOCK_WAYLAND_GREETER_SESSION_READY
             echo STOCK_GREETER_CAPTURE_READY
           else
             echo STOCK_GREETER_READINESS_FAIL
@@ -177,7 +207,21 @@ jobs:
             exit 1
           fi
           # Actual user session must result from ordinary authenticated SDDM interaction.
+          previous_display_pids=''
           for attempt in $(seq 1 150); do
+            display_pids="$(ps -u sddm -o pid=,comm= | awk '$2 ~ /^(sddm-greeter|kwin_wayland)/ {print $1 ":" $2}')"
+            if [[ "$display_pids" != "$previous_display_pids" || "$attempt" == 1 ]]; then
+              echo '--- GREETER PROCESS TRANSITION: late diagnostic, no environment or core contents ---'
+              printf '%s\n' "$display_pids"
+              journalctl -b --no-pager -u sddm.service -n 40 || true
+              journalctl -b --no-pager _COMM=sddm-greeter-qt -n 40 || true
+              journalctl -b --no-pager _COMM=kwin_wayland -n 40 || true
+              if command -v coredumpctl >/dev/null; then
+                coredumpctl --no-pager list /usr/bin/sddm-greeter-qt6 || true
+                coredumpctl --no-pager list /usr/bin/kwin_wayland || true
+              fi
+              previous_display_pids="$display_pids"
+            fi
             # Fresh state while host observes QMP. No credentials, environment,
             # or input data collected; no guest-side screenshots at all.
             if (( attempt % 5 == 1 )); then
@@ -416,6 +460,7 @@ jobs:
           PY
           # Ordinary protected login is only attempted after two visible QMP
           # samples, successful greeter marker and existing password-field check.
+          grep -F STOCK_WAYLAND_GREETER_SESSION_READY "$work/serial.log"
           grep -F STOCK_GREETER_CAPTURE_READY "$work/serial.log"
           # No video, screenshot, or QMP recording during credential entry.
           WORK="$work" /usr/bin/python3 - <<'LOGIN'
@@ -534,7 +579,7 @@ jobs:
           grep -F STOCK_OBSERVATION_END "$work/serial.log"
           grep -F STOCK_GREETER_PROCESS_AND_JOURNAL_READY "$work/serial.log"
           echo "Ordinary unprivileged user authenticated; KDE Wayland session and processes verified. Actual visual correctness requires screenshot review. Authentication interval intentionally not recorded."
-          echo "Headless QMP diagnostic: native screenshots only; continuous video/FPS NOT TESTED. Secure Boot, NVIDIA, physical hardware, Aurora NOT TESTED."
+          echo "Headless QMP Wayland-greeter diagnostic: native screenshots only; continuous video/FPS NOT TESTED. Secure Boot, NVIDIA, physical hardware, Aurora NOT TESTED."
 
       - name: Upload stock guest screenshots only
         if: always()
@@ -544,5 +589,6 @@ jobs:
           path: ${{ runner.temp }}/stock-kde-uefi-captures/
           if-no-files-found: warn
           retention-days: 1
+
 
 
