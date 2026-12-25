@@ -237,6 +237,17 @@ jobs:
               rm -f -- "$bootstrap/target/root/stock-qa-stage/password" "$bootstrap/target/root/stock-qa-stage/configure.sh"
               if test -d "$bootstrap/target/root/stock-qa-stage"; then rmdir "$bootstrap/target/root/stock-qa-stage" || { test "$rc" -ne 0 || rc=1; }; fi
             fi
+            # Stop only GnuPG helpers associated with the two disposable package
+            # keyrings; pacman-key may leave agents after its process exits.
+            if test -d "$bootstrap/target/etc/pacman.d/gnupg"; then
+              chroot "$bootstrap" gpgconf --homedir /target/etc/pacman.d/gnupg --kill all || echo STOCK_TARGET_GPG_HELPER_STOP_WARN
+              if test -x "$bootstrap/target/usr/bin/gpgconf"; then
+                chroot "$bootstrap" chroot /target gpgconf --homedir /etc/pacman.d/gnupg --kill all || echo STOCK_TARGET_CHROOT_GPG_HELPER_STOP_WARN
+              fi
+            fi
+            if test -d "$bootstrap/etc/pacman.d/gnupg"; then
+              chroot "$bootstrap" gpgconf --homedir /etc/pacman.d/gnupg --kill all || echo STOCK_TOOL_GPG_HELPER_STOP_WARN
+            fi
             # arch-chroot tears down its API mounts first. Retry only our scoped mount tree.
             for i in 1 2 3; do
               if ! mountpoint -q "$bootstrap"; then break; fi
@@ -246,6 +257,8 @@ jobs:
             if mountpoint -q "$bootstrap"; then
               echo STOCK_NATIVE_UNMOUNT_FAIL
               findmnt -R "$bootstrap" -o TARGET,FSTYPE || true
+              # Metadata only; no command arguments, environment or file contents.
+              if command -v fuser >/dev/null && mountpoint -q "$bootstrap/target"; then fuser -vm "$bootstrap/target" || true; fi
               test "$rc" -ne 0 || rc=1
             else
               echo STOCK_NATIVE_UNMOUNT_PASS
@@ -264,10 +277,65 @@ jobs:
           cp -L /etc/resolv.conf "$bootstrap/etc/resolv.conf"
           chroot "$bootstrap" /bin/bash -seuo pipefail <<'PACSTRAP'
           export LC_ALL=C.UTF-8
-          pacman-conf SigLevel | tee /tmp/native-sig-policy
-          grep -q Required /tmp/native-sig-policy
-          ! grep -Eq 'Never|TrustAll' /tmp/native-sig-policy
-          pacstrap -K -c /target base linux mkinitcpio systemd sddm plasma-desktop plasma-workspace kwin wayland mesa xorg-server xorg-server-xwayland konsole layer-shell-qt
+          # The verified Docker tool image may intentionally omit installed files.
+          # Log its effective extraction policy, then use the exact signed package's
+          # normal pacman.conf for the native target (not the Docker configuration).
+          printf '%s\n' '--- tool NoExtract / NoUpgrade policy ---'
+          pacman-conf NoExtract || true
+          pacman-conf NoUpgrade || true
+          check_signature_policy() {
+            local conf="$1" repo policy repos
+            policy="$(pacman-conf --config "$conf" SigLevel)"
+            printf '%s\n' "$policy"
+            grep -Eq '(^|[[:space:]])(Required|PackageRequired)([[:space:]]|$)' <<<"$policy"
+            if grep -Eq '(^|[[:space:]])(Never|TrustAll|Optional|PackageOptional|PackageNever|PackageTrustAll)([[:space:]]|$)' <<<"$policy"; then return 1; fi
+            repos="$(pacman-conf --config "$conf" --repo-list)"
+            grep -Fxq core <<<"$repos" && grep -Fxq extra <<<"$repos" || return 1
+            while read -r repo; do
+              [[ "$repo" == core || "$repo" == extra || "$repo" == multilib ]] || return 1
+              policy="$(pacman-conf --config "$conf" --repo "$repo" SigLevel)"
+              printf 'REPOSITORY %s SIGLEVEL %s\n' "$repo" "$policy"
+              grep -Eq '(^|[[:space:]])(Required|PackageRequired)([[:space:]]|$)' <<<"$policy" || return 1
+              if grep -Eq '(^|[[:space:]])(Never|TrustAll|Optional|PackageOptional|PackageNever|PackageTrustAll)([[:space:]]|$)' <<<"$policy"; then return 1; fi
+            done <<<"$repos"
+          }
+          check_signature_policy /etc/pacman.conf
+          pacman -Sp --print-format '%l' pacman >/tmp/stock-pacman-urls
+          pacman -Sw --noconfirm --cachedir /var/cache/pacman/pkg pacman
+          mapfile -t archives < <(find /var/cache/pacman/pkg -maxdepth 1 -type f -name 'pacman-[0-9]*-x86_64.pkg.tar.zst' -print)
+          test "${#archives[@]}" -eq 1
+          pkg="${archives[0]}"
+          selected="$(pacman -Qp "$pkg")"
+          printf 'STOCK_PACMAN_ARCHIVE %s\n' "$selected"
+          # Obtain the matching official detached signature if the downloader
+          # did not retain it; no unsigned config or trust-policy exception.
+          if ! test -s "$pkg.sig"; then
+            mapfile -t urls < <(grep -F "/$(basename "$pkg")" /tmp/stock-pacman-urls)
+            test "${#urls[@]}" -eq 1
+            url="${urls[0]}"
+            [[ "$url" == https://* ]]
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 60 "$url.sig" -o "$pkg.sig"
+          fi
+          pacman-key --verify "$pkg.sig" "$pkg"
+          echo STOCK_PACMAN_DETACHED_SIGNATURE_PASS
+          sha256sum "$pkg" "$pkg.sig"
+          stock=/tmp/stock-pacman.conf
+          bsdtar -xOf "$pkg" etc/pacman.conf >"$stock"
+          test -s "$stock"
+          if grep -Eq '^[[:space:]]*(NoExtract|NoUpgrade)[[:space:]]*=' "$stock"; then echo STOCK_PACMAN_CONFIG_NOT_STOCK; exit 1; fi
+          check_signature_policy "$stock"
+          sha256sum "$stock"
+          echo STOCK_PACMAN_CONFIG_SIGNED_ARCHIVE_PASS
+          pacstrap -C "$stock" -K -c /target base linux mkinitcpio systemd sddm plasma-desktop plasma-workspace kwin wayland mesa xorg-server xorg-server-xwayland konsole layer-shell-qt
+          test -f /target/etc/pacman.conf && test ! -L /target/etc/pacman.conf
+          cmp "$stock" /target/etc/pacman.conf
+          test "$(pacman --root /target --config "$stock" -Q pacman)" = "$selected"
+          # Check real ext4 installation before arch-chroot hides any API paths.
+          pacman --root /target --config "$stock" -Qk filesystem pacman bash shadow pam pambase systemd linux mkinitcpio sddm plasma-desktop plasma-workspace kwin mesa xorg-server xorg-xwayland qt6-base qt6-declarative layer-shell-qt
+          for p in etc/pacman.conf etc/pacman.d/mirrorlist etc/pam.d/sddm etc/pam.d/sddm-greeter usr/bin/pacman-conf usr/bin/sddm usr/bin/sddm-greeter-qt6 usr/bin/kwin_wayland usr/bin/startplasma-wayland usr/bin/plasmashell usr/share/wayland-sessions/plasma.desktop usr/share/sddm/themes/breeze/Main.qml usr/lib/systemd/system/sddm.service; do
+            test -s "/target/$p" || { echo "STOCK_NATIVE_REQUIRED_PATH_MISSING $p"; exit 1; }
+          done
+          echo STOCK_NATIVE_PACKAGE_CONFIG_AND_PATHS_PASS
           PACSTRAP
           stage="$bootstrap/target/root/stock-qa-stage"
           test ! -e "$stage" && test ! -L "$stage"
