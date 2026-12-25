@@ -210,6 +210,104 @@ jobs:
             fi
             printf '%s\n' "STOCK_POST_GREETER_SNAPSHOT_COMPLETE $label"
           }
+          # systemd-coredump MESSAGE contains the stack when libdw generated one.
+          # Request only explicit fields for exact synthetic greeter crashes. Never
+          # read/upload a core image, process environment, arguments, maps or fd data.
+          collect_crash_stacks() {
+            local uid exe scratch summary module candidate buildid p
+            uid="$(id -u sddm)"
+            scratch="$(mktemp -d /run/stock-qa-crash-XXXXXXXX)"
+            cat >"$scratch/filter.py" <<'CRASH_FILTER'
+          import json, os, re, sys
+          uid, exe = sys.argv[1:]
+          records = frames = symbols = 0
+          modules = set()
+          safe_module = re.compile(r"^[A-Za-z0-9_.+-]{1,160}$")
+          frame = re.compile(r"^\s*#(\d+)\s+0x[0-9a-fA-F]+\s+(.+?)\s+\(([^()\s]+)\s+\+\s+0x([0-9a-fA-F]+)\)\s*$")
+          thread = re.compile(r"^\s*Stack trace of thread (\d+):\s*$")
+          build = re.compile(r"^\s*Module (\S+) with build-id ([0-9a-fA-F]{8,128})\.?\s*$")
+          for line in sys.stdin:
+              try: row=json.loads(line)
+              except json.JSONDecodeError: continue
+              if not isinstance(row,dict): continue
+              if row.get("COREDUMP_UID") != uid or row.get("COREDUMP_EXE") != exe or row.get("COREDUMP_SIGNAL") != "11":
+                  continue
+              pid=row.get("COREDUMP_PID","")
+              if not isinstance(pid,str) or not pid.isdecimal(): continue
+              records+=1
+              print(f"STOCK_CRASH_RECORD exe={exe} pid={pid} uid={uid} signal=11")
+              message=row.get("MESSAGE","")
+              if not isinstance(message,str): continue
+              thread_count=0; thread_frames=0
+              for item in message.splitlines():
+                  match=thread.fullmatch(item)
+                  if match:
+                      thread_count+=1; thread_frames=0
+                      if thread_count<=8: print(f"STACK_THREAD {match.group(1)}")
+                      continue
+                  match=build.fullmatch(item)
+                  if match:
+                      module=os.path.basename(match.group(1))
+                      if safe_module.fullmatch(module):
+                          print(f"STACK_MODULE_BUILD_ID {module} {match.group(2).lower()}")
+                          modules.add(module)
+                      continue
+                  match=frame.fullmatch(item)
+                  if not match or thread_count>8 or thread_frames>=16: continue
+                  module=os.path.basename(match.group(3))
+                  symbol=match.group(2)
+                  if not safe_module.fullmatch(module): continue
+                  # ELF symbol names only (no arguments/values, absolute PC or core data).
+                  if not re.fullmatch(r"[A-Za-z0-9_:.~<>, *&()\[\]/$+\-]{1,180}",symbol):
+                      symbol="[unavailable]"
+                  print(f"STACK_FRAME {match.group(1)} {symbol} {module}+0x{match.group(4).lower()}")
+                  modules.add(module)
+                  thread_frames+=1; frames+=1
+                  if symbol not in ("n/a","??","[unavailable]"): symbols+=1
+          for module in sorted(modules): print(f"STACK_MODULE {module}")
+          print(f"STOCK_CRASH_RECORDS={records} STOCK_STACK_FRAMES={frames} STOCK_STACK_SYMBOLIZED={symbols}")
+          if not records: print("STOCK_CRASH_RECORD_NOT_FOUND")
+          elif not frames: print("STOCK_CRASH_STACK_NOT_TESTED_NO_SYSTEMD_BACKTRACE")
+          elif not symbols: print("STOCK_CRASH_STACK_OFFSETS_ONLY")
+          else: print("STOCK_CRASH_STACK_AVAILABLE")
+          CRASH_FILTER
+            for exe in /usr/bin/sddm-greeter-qt6 /usr/bin/kwin_wayland; do
+              summary="$scratch/$(basename "$exe").txt"
+              if (
+                set -o pipefail
+                timeout 20s journalctl -b --no-pager --all -n 3 -o json \
+                  --output-fields=COREDUMP_PID,COREDUMP_UID,COREDUMP_EXE,COREDUMP_SIGNAL,MESSAGE \
+                  "COREDUMP_UID=$uid" "COREDUMP_EXE=$exe" COREDUMP_SIGNAL=11 |
+                  python3 "$scratch/filter.py" "$uid" "$exe"
+              ) >"$summary"; then
+                cat "$summary"
+              else
+                echo "STOCK_CRASH_STACK_QUERY_WARN $exe"
+              fi
+              # Resolve module names to installed ELF build IDs from bounded
+              # standard paths. No untrusted search path, no debug downloads.
+              while read -r _ module; do
+                [[ "$module" =~ ^[A-Za-z0-9_.+-]+$ ]] || continue
+                candidate=''
+                for p in "/usr/lib/$module" "/usr/bin/$module" "/usr/lib/dri/$module"; do
+                  if test -f "$p"; then candidate="$p"; break; fi
+                done
+                if [[ -z "$candidate" ]]; then
+                  candidate="$(find /usr/lib/qt6/plugins -type f -name "$module" -print -quit 2>/dev/null || true)"
+                fi
+                if [[ -n "$candidate" ]] && command -v readelf >/dev/null; then
+                  buildid="$(readelf -n "$candidate" 2>/dev/null | awk '/Build ID:/{print $3; exit}' || true)"
+                  if [[ "$buildid" =~ ^[0-9a-fA-F]+$ ]]; then
+                    printf 'INSTALLED_ELF_BUILD_ID %s %s\n' "$candidate" "$buildid"
+                    timeout 5s pacman --color never -Qo "$candidate" || true
+                  fi
+                fi
+              done < <(grep '^STACK_MODULE ' "$summary" | head -40)
+            done
+            rm -f -- "$scratch/filter.py" "$scratch/sddm-greeter-qt6.txt" "$scratch/kwin_wayland.txt"
+            rmdir "$scratch"
+            echo STOCK_CRASH_DIAGNOSTIC_COMPLETE
+          }
           post_greeter_window() {
             local start elapsed next=0 prev='' state reason transitions=0
             start=$SECONDS
@@ -230,6 +328,7 @@ jobs:
               sleep 2
             done
             post_greeter_snapshot final_before_auth_or_failure
+            collect_crash_stacks
             echo STOCK_GREETER_DIAGNOSTIC_COMPLETE
           }
           session_matches() {
@@ -743,6 +842,7 @@ jobs:
           with Image.open(frame) as im:
               im.save(cap/"greeter-framebuffer.png")
           PY
+          grep -F STOCK_CRASH_DIAGNOSTIC_COMPLETE "$work/serial.log"
           grep -F STOCK_GREETER_DIAGNOSTIC_COMPLETE "$work/serial.log"
           WORK="$work" /usr/bin/python3 - <<'LOGIN'
           import json, os, pathlib, re, socket, time
