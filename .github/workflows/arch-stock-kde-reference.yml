@@ -157,14 +157,90 @@ jobs:
             journalctl -b -k --no-pager | grep -Ei 'drm|virtio.*gpu|fbcon|simpledrm' | tail -60 || true
             for status in /sys/class/drm/card*-*/status; do test ! -f "$status" || { printf '%s ' "$status"; cat "$status"; }; done
           }
+          # Pre-authentication only: bounded metadata/logs, no credentials,
+          # process environment, Xauthority, socket or core contents.
+          post_greeter_snapshot() {
+            local label="$1" uid exe log status p
+            uid="$(id -u sddm)"
+            printf '\n--- STOCK_POST_GREETER %s uptime=%s sddm_uid=%s ---\n' "$label" "$(cut -d' ' -f1 /proc/uptime)" "$uid"
+            systemctl show sddm.service -p ActiveState -p SubState -p MainPID -p NRestarts -p Result || true
+            cat /sys/class/tty/tty0/active || true
+            loginctl show-seat seat0 -p ActiveSession -p Sessions -p CanGraphical || true
+            loginctl list-sessions --no-legend || true
+            ps -eo pid=,ppid=,sid=,stat=,tty=,comm= | awk '$5 ~ /^tty[12]$/ || $6 ~ /^(sddm|kwin|Xorg|plasmashell|agetty)/' || true
+            for status in /sys/class/drm/card*-*/status; do
+              if test -r "$status"; then
+                printf '%s: ' "$status"; cat "$status"
+                for p in enabled modes; do
+                  if test -r "${status%/*}/$p"; then printf '%s: ' "$p"; head -8 "${status%/*}/$p"; fi
+                done
+              fi
+            done
+            printf '%s\n' '--- SDDM service/logind ---'
+            timeout 8s journalctl -b --no-pager -o short-precise -u sddm.service -u systemd-logind.service -n 60 || echo STOCK_JOURNAL_QUERY_WARN
+            printf '%s\n' '--- actual sddm uid journal ---'
+            timeout 8s journalctl -b --no-pager -o short-precise "_UID=$uid" -n 60 || echo STOCK_UID_JOURNAL_QUERY_WARN
+            # Exact installed package executables (paths qualified before native boot).
+            for exe in /usr/lib/sddm/sddm-helper /usr/lib/sddm/sddm-helper-start-wayland /usr/bin/sddm-greeter-qt6 /usr/bin/kwin_wayland /usr/bin/Xorg /usr/lib/Xorg; do
+              if test -x "$exe"; then
+                exe="$(readlink -f "$exe")"
+                timeout 5s pacman --color never -Qo "$exe" || echo STOCK_GRAPHICS_EXE_OWNER_WARN
+                printf '%s\n' "--- journal executable $exe ---"
+                timeout 8s journalctl -b --no-pager -o short-precise "_EXE=$exe" -n 35 || echo STOCK_EXE_JOURNAL_QUERY_WARN
+              fi
+            done
+            for log in /var/log/Xorg.*.log /var/lib/sddm/.local/share/xorg/Xorg.*.log; do
+              if test -f "$log" && test ! -L "$log"; then
+                printf '%s\n' "--- Xorg graphics/error log $log ---"
+                grep -Ei '\(EE\)|\(WW\)|modeset|glamor|DRI[23]|renderer|screen|output' "$log" | tail -65 || true
+              fi
+            done
+            for log in /var/lib/sddm/.local/share/sddm.log /var/lib/sddm/.local/share/sddm/xorg-session.log /var/lib/sddm/.local/share/sddm/wayland-session.log; do
+              if test -f "$log" && test ! -L "$log"; then
+                printf '%s\n' "--- stock greeter log $log ---"
+                tail -50 "$log" || true
+              fi
+            done
+            if command -v coredumpctl >/dev/null; then
+              printf '%s\n' '--- coredump metadata only (no core contents) ---'
+              timeout 8s coredumpctl --no-pager --no-legend list "COREDUMP_UID=$uid" | tail -20 || true
+              timeout 8s coredumpctl --no-pager --no-legend list COREDUMP_EXE=/usr/bin/Xorg | tail -20 || true
+            else
+              echo STOCK_COREDUMP_METADATA_NOT_TESTED
+            fi
+            printf '%s\n' "STOCK_POST_GREETER_SNAPSHOT_COMPLETE $label"
+          }
+          post_greeter_window() {
+            local start elapsed next=0 prev='' state reason transitions=0
+            start=$SECONDS
+            while (( SECONDS-start < 85 )); do
+              elapsed=$((SECONDS-start))
+              state="$(ps -eo pid=,stat=,tty=,comm= | awk '$4 ~ /^(sddm|kwin|Xorg)/')"
+              state+=$'\n'"$(loginctl show-seat seat0 -p ActiveSession --value 2>/dev/null || true)"
+              reason=''
+              if (( elapsed >= next )); then
+                reason="scheduled_$elapsed"
+                next=$((elapsed+25))
+              elif [[ "$state" != "$prev" ]] && (( transitions < 4 )); then
+                reason="transition_$elapsed"
+                transitions=$((transitions+1))
+              fi
+              if [[ -n "$reason" ]]; then post_greeter_snapshot "$reason"; fi
+              prev="$state"
+              sleep 2
+            done
+            post_greeter_snapshot final_before_auth_or_failure
+            echo STOCK_GREETER_DIAGNOSTIC_COMPLETE
+          }
           session_matches() {
-            local name="$1" kind="$2" class="$3" sid
+            local name="$1" kind="$2" class="$3" sid props
             while read -r sid _; do
               test -n "$sid" || continue
-              test "$(loginctl show-session "$sid" -p Name --value)" = "$name" || continue
-              test "$(loginctl show-session "$sid" -p Class --value)" = "$class" || continue
-              test "$(loginctl show-session "$sid" -p Type --value)" = "$kind" || continue
-              test "$(loginctl show-session "$sid" -p Active --value)" = yes || continue
+              if ! props="$(loginctl show-session "$sid" -p Name -p Class -p Type -p Active 2>/dev/null)"; then printf 'STOCK_SESSION_DISAPPEARED %s\n' "$sid" >&2; continue; fi
+              grep -Fxq "Name=$name" <<<"$props" || continue
+              grep -Fxq "Class=$class" <<<"$props" || continue
+              grep -Fxq "Type=$kind" <<<"$props" || continue
+              grep -Fxq Active=yes <<<"$props" || continue
               printf '%s\n' "$sid"; return 0
             done < <(loginctl list-sessions --no-legend)
             return 1
@@ -184,13 +260,19 @@ jobs:
               echo STOCK_SDDM_ACTIVE
               diagnostics greeter_ready
               echo STOCK_GREETER_PROCESS_AND_JOURNAL_READY
-              echo STOCK_GREETER_CAPTURE_READY
               break
             fi
             if (( i % 15 == 1 )); then diagnostics "greeter_wait_$i"; fi
             sleep 2
           done
-          if ! greeter_ready; then diagnostics greeter_failed; echo STOCK_GREETER_READINESS_FAIL; exit 1; fi
+          # Observe actual greeter lifecycle even if it exits immediately after readiness.
+          post_greeter_window
+          if ! greeter_ready; then echo STOCK_GREETER_READINESS_FAIL; exit 1; fi
+          if session_matches qa-user wayland user >/dev/null || pgrep -u qa-user -x plasmashell >/dev/null; then
+            echo STOCK_UNEXPECTED_PREAUTH_USER_SESSION_FAIL; echo STOCK_GREETER_READINESS_FAIL; exit 1
+          fi
+          # No post-greeter diagnostic snapshot can overlap the protected login.
+          echo STOCK_GREETER_CAPTURE_READY
           for i in $(seq 1 120); do
             if sid="$(session_matches qa-user wayland user)" &&
                pgrep -u qa-user -x plasmashell >/dev/null &&
@@ -648,8 +730,8 @@ jobs:
                   if visible_after_marker >= 2 and time.monotonic()-observed >= 5:
                       qualified_frame=True
                       break
-                  if time.monotonic()-observed >= 90:
-                      print("GREETER_DISPLAY_NOT_VISIBLE_WITHIN_90S",flush=True)
+                  if time.monotonic()-observed >= 15:
+                      print("GREETER_DISPLAY_NOT_VISIBLE_AFTER_DIAGNOSTIC_WINDOW",flush=True)
                       break
               time.sleep(4)
           print("REAL_FRAMEBUFFER_DISTINCT_TRANSITIONS", len(samples))
@@ -661,6 +743,7 @@ jobs:
           with Image.open(frame) as im:
               im.save(cap/"greeter-framebuffer.png")
           PY
+          grep -F STOCK_GREETER_DIAGNOSTIC_COMPLETE "$work/serial.log"
           WORK="$work" /usr/bin/python3 - <<'LOGIN'
           import json, os, pathlib, re, socket, time
           from PIL import Image
