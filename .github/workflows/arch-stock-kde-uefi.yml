@@ -47,8 +47,10 @@ jobs:
           qpid=""
           xpid=""
           vpid=""
+          geopid=""
           cleanup() {
             if [[ -n "$vpid" ]]; then kill -INT "$vpid" 2>/dev/null || true; wait "$vpid" 2>/dev/null || true; fi
+            if [[ -n "$geopid" ]]; then kill "$geopid" 2>/dev/null || true; wait "$geopid" 2>/dev/null || true; fi
             if [[ -n "$qpid" ]]; then kill "$qpid" 2>/dev/null || true; wait "$qpid" 2>/dev/null || true; fi
             if [[ -n "$xpid" ]]; then kill "$xpid" 2>/dev/null || true; wait "$xpid" 2>/dev/null || true; fi
             docker rm "$build" >/dev/null 2>&1 || true
@@ -61,7 +63,7 @@ jobs:
           }
           trap cleanup EXIT
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-gui ovmf gdisk dosfstools mtools ffmpeg xvfb xauth x11-utils python3-pil
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-gui ovmf gdisk dosfstools mtools ffmpeg xvfb xauth x11-utils python3-pil python3-xlib
           command -v qemu-system-x86_64
           export CAPTURE_DIR="$RUNNER_TEMP/stock-kde-uefi-captures"
           mkdir -m700 "$CAPTURE_DIR"
@@ -299,6 +301,54 @@ jobs:
           done
           xdpyinfo >/dev/null
           qemu-system-x86_64 -display help
+          # The dedicated X server contains only the QEMU SDL window.  Its initial
+          # firmware window can be 640x480 and grow later without re-centering.
+          # Record geometry changes (no pixels/keystrokes) and anchor the visible
+          # large root child at 0,0. A detected crop still fails video qualification.
+          cat >"$work/window-observer.py" <<'GEOMETRY'
+          import json, time
+          from Xlib import X, display, error
+          d=display.Display()
+          root=d.screen().root
+          last=None
+          while True:
+              try:
+                  windows=[]
+                  for win in root.query_tree().children:
+                      try:
+                          a=win.get_attributes()
+                          g=win.get_geometry()
+                          if a.map_state==X.IsViewable and g.width>=640 and g.height>=480:
+                              windows.append((win,g))
+                      except error.BadWindow:
+                          continue
+                  if len(windows)==1:
+                      win,g=windows[0]
+                      before=(g.x,g.y,g.width,g.height)
+                      fits=before[0]>=0 and before[1]>=0 and before[0]+before[2]<=1600 and before[1]+before[3]<=1000
+                      if g.x or g.y:
+                          win.configure(x=0,y=0)
+                          d.sync()
+                      g=win.get_geometry()
+                      after=(g.x,g.y,g.width,g.height)
+                      after_fits=after[0]>=0 and after[1]>=0 and after[0]+after[2]<=1600 and after[1]+after[3]<=1000
+                      entry=(win.id,before,after,fits,after_fits)
+                      if entry!=last:
+                          print(json.dumps({"time_monotonic":time.monotonic(),"window_id":win.id,
+                               "before":before,"after":after,"before_fully_visible":fits,
+                               "after_fully_visible":after_fits}),flush=True)
+                          last=entry
+                  elif len(windows)>1:
+                      entry=("ambiguous",tuple(w.id for w,g in windows))
+                      if entry!=last:
+                          print(json.dumps({"time_monotonic":time.monotonic(),"ambiguous":list(entry[1])}),flush=True)
+                          last=entry
+              except error.BadWindow:
+                  pass
+              time.sleep(.05)
+          GEOMETRY
+          /usr/bin/python3 -u "$work/window-observer.py" >"$CAPTURE_DIR/window-geometry.jsonl" 2>"$work/window-observer.err" &
+          geopid=$!
           # Actual capture input is 30 fps. Preserve timestamps; no output rate or frame interpolation.
           ffmpeg -hide_banner -nostdin -loglevel warning -y -f x11grab -draw_mouse 0 \
             -framerate 30 -video_size 1600x1000 -i "$DISPLAY" -an \
@@ -360,6 +410,7 @@ jobs:
           samples = []
           index = 0
           observed = None
+          visible_after_marker = 0
           final_fractions = []
           while time.monotonic() < deadline:
               frame = work / "frame.ppm"
@@ -399,9 +450,15 @@ jobs:
               if serial.exists() and b"STOCK_GREETER_READINESS_FAIL" in serial.read_bytes():
                   break
               if serial.exists() and b"STOCK_GREETER_CAPTURE_READY" in serial.read_bytes():
-                  if not observed:
+                  if observed is None:
                       observed = time.monotonic()
-                  elif time.monotonic() - observed >= 5:
+                  # The SDDM process/journal marker alone can coincide with a
+                  # black framebuffer. Wait for 2 real nonblack samples.
+                  visible_after_marker = visible_after_marker + 1 if non_dark >= .05 else 0
+                  if visible_after_marker >= 2 and time.monotonic()-observed >= 5:
+                      break
+                  if time.monotonic()-observed >= 90:
+                      print("GREETER_DISPLAY_NOT_VISIBLE_WITHIN_90S",flush=True)
                       break
               time.sleep(2)
           print("REAL_FRAMEBUFFER_DISTINCT_TRANSITIONS", len(samples))
@@ -437,51 +494,83 @@ jobs:
           VIDEO
           # All recording processes have stopped before entering a synthetic credential.
           grep -F STOCK_GREETER_CAPTURE_READY "$work/serial.log"
-          # Inspect the real SDL window geometry and compare simultaneous screen/framebuffer.
-          # The comparison requires the complete guest framebuffer to fit within the Xvfb screen.
-          xwininfo -root -tree > "$work/window-tree.txt"
-          WORK="$work" /usr/bin/python3 - <<'FRAMING'
-          import json, os, pathlib, re, subprocess
+          # Validate actual fresh QMP and X11 images; save diagnostics before
+          # failing. Two black images must never count as a framing PASS.
+          cat >"$work/framing.py" <<'FRAMING'
+          import json, os, pathlib, socket, subprocess, sys
           from PIL import Image, ImageChops, ImageStat
+          from Xlib import X, display, error
           work=pathlib.Path(os.environ["WORK"])
           cap=pathlib.Path(os.environ["CAPTURE_DIR"])
-          tree=(work/"window-tree.txt").read_text()
-          qmp=Image.open(work/"frame.ppm").convert("RGB")
+          label=sys.argv[1]
+          assert label in ("greeter","desktop")
+          path=work/(label+"-frame.ppm")
+          sock=socket.socket(socket.AF_UNIX)
+          sock.settimeout(10)
+          sock.connect(str(work/"qmp.sock"))
+          f=sock.makefile("rwb")
+          assert "QMP" in json.loads(f.readline())
+          def call(command,args=None):
+              req={"execute":command}
+              if args is not None: req["arguments"]=args
+              f.write(json.dumps(req).encode()+b"\n"); f.flush()
+              while True:
+                  reply=json.loads(f.readline())
+                  if "error" in reply: raise RuntimeError("QMP capture failed")
+                  if "return" in reply: return reply["return"]
+          call("qmp_capabilities")
+          path.unlink(missing_ok=True)
+          call("screendump",{"filename":str(path)})
+          f.close(); sock.close()
+          qmp=Image.open(path).convert("RGB")
+          qmp.save(cap/(label+"-framebuffer.png"))
           w,h=qmp.size
-          full=cap/"greeter-window-full.png"
+          full=cap/(label+"-window-full.png")
           subprocess.run(["ffmpeg","-v","error","-y","-f","x11grab","-draw_mouse","0",
                           "-video_size","1600x1000","-i",os.environ["DISPLAY"],"-frames:v","1",str(full)],check=True)
           screen=Image.open(full).convert("RGB")
           assert screen.size==(1600,1000)
-          # QEMU SDL window should be fully within the dedicated Xvfb bounds.
+          # Preserve the actual window tree even if there is no suitable window.
+          with (cap/(label+"-window-tree.txt")).open("w") as out:
+              subprocess.run(["xwininfo","-root","-tree"],stdout=out,check=True)
+          d=display.Display()
           windows=[]
-          for line in tree.splitlines():
-              if "qemu" not in line.lower():
+          for win in d.screen().root.query_tree().children:
+              try:
+                  a=win.get_attributes()
+                  g=win.get_geometry()
+                  if a.map_state==X.IsViewable:
+                      windows.append({"id":win.id,"x":g.x,"y":g.y,"width":g.width,"height":g.height})
+              except error.BadWindow:
                   continue
-              m=re.search(r"(\d+)x(\d+)[+-]\d+[+-]\d+\s+([+-]\d+)([+-]\d+)",line)
-              if m:
-                  ww,hh,x,y=map(int,m.groups())
-                  if ww>=w and hh>=h and x>=0 and y>=0 and x+ww<=1600 and y+hh<=1000:
-                      windows.append((ww,hh,x,y))
-          if not windows:
-              raise RuntimeError("no verified fully visible QEMU window")
-          # Compare full native framebuffer against candidate visible X11 window crops;
-          # this is a framing check, not an authenticated greeter identification.
-          ref=qmp.resize((64,36))
-          best=None
-          for ww,hh,x,y in windows:
-              for dx in set((0,max(0,(ww-w)//2),max(0,ww-w))):
-                  for dy in set((0,max(0,(hh-h)//2),max(0,hh-h))):
-                      other=screen.crop((x+dx,y+dy,x+dx+w,y+dy+h)).resize((64,36))
-                      score=sum(ImageStat.Stat(ImageChops.difference(ref,other)).mean)/3
-                      candidate=(round(score,3),ww,hh,x,y,dx,dy)
-                      if best is None or candidate<best:
-                          best=candidate
-          print("FULL_FRAMEBUFFER_VS_WINDOW_MEAN_RGB_DIFF",best[0])
-          (cap/"framing.json").write_text(json.dumps({"framebuffer_size":[w,h],"xvfb_size":[1600,1000],
-                     "mean_rgb_difference":best[0],"window_geometry":best[1:5]},indent=2))
-          assert best[0]<20,"framebuffer/window mismatch or crop"
+          d.close()
+          def fraction(im):
+              r,g,b=im.split()
+              maxima=ImageChops.lighter(ImageChops.lighter(r,g),b)
+              return sum(maxima.histogram()[25:])/(im.width*im.height)
+          report={"framebuffer_size":[w,h],"xvfb_size":list(screen.size),
+                  "root_children":windows,"qmp_non_dark_fraction":fraction(qmp)}
+          report_path=cap/(label+"-framing.json")
+          def save():
+              report_path.write_text(json.dumps(report,indent=2))
+          save()
+          candidates=[g for g in windows if g["width"]==w and g["height"]==h
+                      and g["x"]>=0 and g["y"]>=0 and g["x"]+w<=1600 and g["y"]+h<=1000]
+          if len(candidates)!=1:
+              report["failure"]="expected exactly one fully visible native-size SDL window"
+              save(); raise RuntimeError(report["failure"])
+          g=candidates[0]
+          actual=screen.crop((g["x"],g["y"],g["x"]+w,g["y"]+h))
+          report["window_geometry"]=g
+          report["window_non_dark_fraction"]=fraction(actual)
+          report["mean_rgb_difference"]=sum(ImageStat.Stat(ImageChops.difference(
+              qmp.resize((64,36)),actual.resize((64,36)))).mean)/3
+          save()
+          print(label,"FULL_FRAMEBUFFER_VS_WINDOW",report["mean_rgb_difference"],flush=True)
+          assert min(report["qmp_non_dark_fraction"],report["window_non_dark_fraction"])>=.05, "visible display not confirmed"
+          assert report["mean_rgb_difference"]<20, "framebuffer/window mismatch or crop"
           FRAMING
+          WORK="$work" /usr/bin/python3 "$work/framing.py" greeter
           # No video, screenshot, or QMP recording during credential entry.
           WORK="$work" /usr/bin/python3 - <<'LOGIN'
           import json, os, pathlib, re, socket, time
@@ -558,33 +647,8 @@ jobs:
           LOGIN
           # Credentials were never recorded. Separate actual post-login desktop recording.
           # Capture the actual guest framebuffer after the verified login, not a reconstruction.
-          WORK="$work" /usr/bin/python3 - <<'DESKTOP'
-          import json, os, pathlib, socket, subprocess, time
-          work=pathlib.Path(os.environ["WORK"])
-          cap=pathlib.Path(os.environ["CAPTURE_DIR"])
-          time.sleep(8)
-          sock=socket.socket(socket.AF_UNIX)
-          sock.settimeout(10)
-          sock.connect(str(work/"qmp.sock"))
-          f=sock.makefile("rwb")
-          assert "QMP" in json.loads(f.readline())
-          def call(command,args=None):
-              req={"execute":command}
-              if args is not None: req["arguments"]=args
-              f.write(json.dumps(req).encode()+b"\n"); f.flush()
-              while True:
-                  reply=json.loads(f.readline())
-                  if "error" in reply: raise RuntimeError("desktop QMP capture failed")
-                  if "return" in reply: return reply["return"]
-          call("qmp_capabilities")
-          path=work/"desktop.ppm"
-          call("screendump",{"filename":str(path)})
-          f.close(); sock.close()
-          subprocess.run(["ffmpeg","-v","error","-y","-i",str(path),"-frames:v","1",str(cap/"desktop-framebuffer.png")],check=True)
-          subprocess.run(["ffmpeg","-v","error","-y","-f","x11grab","-draw_mouse","0",
-                          "-video_size","1600x1000","-i",os.environ["DISPLAY"],"-frames:v","1",
-                          str(cap/"desktop-window-full.png")],check=True)
-          DESKTOP
+          sleep 8
+          WORK="$work" /usr/bin/python3 "$work/framing.py" desktop
           ffmpeg -hide_banner -nostdin -loglevel warning -y -f x11grab -draw_mouse 0 \
             -framerate 30 -video_size 1600x1000 -i "$DISPLAY" -an \
             -fps_mode passthrough -c:v libx264 -preset ultrafast -crf 28 -threads 2 \
@@ -612,7 +676,7 @@ jobs:
           # Only stock synthetic guest imagery and timing metadata are retained.
           assert all(x.stat().st_size < 8*1024*1024 for x in frames)
           print("REAL_STOCK_FRAME_COUNT", len(frames))
-          (p/"README.txt").write_text("Stock synthetic Arch guest only. Frames captured from real QEMU framebuffer; normalized size 960x540. continuous-boot.mp4 is real 1600x1000 Xvfb/x11grab capture at requested 30 fps, preserved timestamps, not upsampled; actual ffprobe metadata included. MP4/GIF show sampled framebuffer images approximately 2 seconds apart; precise capture timing is in JSONL. Not high-frame-rate real-time capture. Actual timing in capture-timing.jsonl. UEFI boot requires guest serial confirmation; SDDM process/greeter readiness does not mean KDE login. Sampled non-dark RGB fraction is diagnostic only. Normal ephemeral SDDM login is intentionally omitted from recordings. Authenticated KDE session requires actual guest marker. Secure Boot, NVIDIA, Aurora and physical boot are NOT TESTED.\n")
+          (p/"README.txt").write_text("Stock synthetic Arch guest only. Frames captured from real QEMU framebuffer; normalized size 960x540. continuous-boot.mp4 is real 1600x1000 Xvfb/x11grab capture at requested 30 fps, preserved timestamps, not upsampled; actual ffprobe metadata included. MP4/GIF show sampled framebuffer images approximately 2 seconds apart; precise capture timing is in JSONL. Not high-frame-rate real-time capture. Actual timing in capture-timing.jsonl. UEFI boot requires guest serial confirmation; SDDM process/greeter readiness does not mean KDE login. Sampled non-dark RGB fraction is diagnostic only. Normal ephemeral SDDM login is intentionally omitted from recordings. Authenticated KDE session requires actual guest marker. Native framebuffer PNGs and X11 window PNGs are compared independently; both must be visibly nonblack. Window geometry changes are recorded (50ms polling; not proof of no sub-poll transient). Secure Boot, NVIDIA, Aurora and physical boot are NOT TESTED.\n")
           INFO
           cat "$work/serial.log"
           cat "$work/qemu.log"
@@ -622,6 +686,16 @@ jobs:
           grep -F STOCK_OBSERVATION_END "$work/serial.log"
           grep -F STOCK_GREETER_PROCESS_AND_JOURNAL_READY "$work/serial.log"
           test "$video_status" -eq 0
+          # Geometry watcher never records pixels or input, including during authentication.
+          kill -0 "$geopid"
+          python3 - <<'GEOMETRYGATE'
+          import os, json, pathlib
+          p=pathlib.Path(os.environ["CAPTURE_DIR"])/"window-geometry.jsonl"
+          rows=[json.loads(line) for line in p.read_text().splitlines()]
+          assert rows,"no actual SDL window geometry observations"
+          assert all(r.get("before_fully_visible") and r.get("after_fully_visible") for r in rows),"out-of-bounds or ambiguous SDL window observed; continuous video not fully qualified"
+          print("OBSERVED_WINDOW_GEOMETRY_PASS",len(rows),"changes")
+          GEOMETRYGATE
           echo "Ordinary unprivileged user authenticated; KDE Wayland session and processes verified. Actual visual correctness requires screenshot review. Authentication interval intentionally not recorded."
           echo "UEFI boot guest marker PASS. NOT TESTED: Secure Boot, NVIDIA, physical hardware, Aurora."
 
@@ -633,3 +707,4 @@ jobs:
           path: ${{ runner.temp }}/stock-kde-uefi-captures/
           if-no-files-found: warn
           retention-days: 1
+
