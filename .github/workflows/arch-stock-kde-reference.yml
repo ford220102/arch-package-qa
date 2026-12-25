@@ -1,0 +1,624 @@
+name: Stock Arch KDE native reference X11 and Wayland
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/arch-stock-kde-reference.yml"
+permissions: {}
+concurrency:
+  group: stock-arch-kde-native-reference
+  cancel-in-progress: false
+jobs:
+  stock-guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+    steps:
+      - name: Verify runner capacity
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "${RUNNER_TEMP}"
+          free -h
+          test "$(df -Pk "${RUNNER_TEMP}" | awk 'END{print $4}')" -ge 11534336
+          test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 6291456
+          command -v docker
+      - name: Install pinned cosign verifier
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+      - name: Verify official Arch image
+        shell: bash
+        run: |
+          set -euo pipefail
+          cosign verify "$ARCH_IMAGE" \
+            --certificate-identity-regexp '^https://gitlab\.archlinux\.org/archlinux/archlinux-docker//\.gitlab-ci\.yml@refs/tags/v20261220\.0\.641360$' \
+            --certificate-oidc-issuer https://gitlab.archlinux.org
+          docker pull --platform linux/amd64 "$ARCH_IMAGE"
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{.Architecture}}')" = amd64
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = d9f7a01562208910488140c54ffe402c3e7a231e
+      - name: Native installation and stock greeter comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/stock-reference-XXXXXXXX")"
+          bootstrap="$work/bootstrap"
+          build="stock-reference-tools-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          export CAPTURE_ROOT="$RUNNER_TEMP/stock-kde-reference-captures"
+          mkdir -m700 "$CAPTURE_ROOT"
+          qpid=""
+          cleanup() {
+            if [[ -n "$qpid" ]]; then kill "$qpid" 2>/dev/null || true; wait "$qpid" 2>/dev/null || true; fi
+            docker rm "$build" >/dev/null 2>&1 || true
+            if test -d "$bootstrap"; then
+              # All API mounts were in a private namespace; refuse cleanup if any leaked.
+              if findmnt -rn -o TARGET | grep -Fq "$bootstrap"; then echo STOCK_MOUNT_LEAK_FAIL; return 1; fi
+              sudo rm -rf -- "$bootstrap"
+            fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf gdisk dosfstools mtools e2fsprogs python3-pil
+          test "$(df -Pk "$work" | awk 'END{print $4}')" -ge 10485760
+          openssl rand -hex 16 >"$work/credential-master"
+          chmod 0600 "$work/credential-master"
+          printf '%s\n' 'Reference: official signed Arch sources, native ext4 pacstrap installation, package-identical X11 and Wayland greeter boots; no custom preflight blocks SDDM. Stock Plasma Wayland user session, synthetic protected login, normal KDE session-bus logout. Native QMP screenshots only; no auth interval capture, no private Aurora, no physical hardware or Secure Boot claim.' >"$CAPTURE_ROOT/README.txt"
+          docker create -i --name "$build" --pull=never --platform linux/amd64 --cpus=3 --memory=3g --pids-limit=512 --security-opt=no-new-privileges "$ARCH_IMAGE" /bin/bash -seuo pipefail >/dev/null
+          docker start -ai "$build" <<'TOOLS'
+          export LC_ALL=C.UTF-8
+          pacman-conf SigLevel | tee /tmp/signature-policy.txt
+          grep -q Required /tmp/signature-policy.txt
+          if grep -Eq 'Never|TrustAll' /tmp/signature-policy.txt; then exit 1; fi
+          pacman -Syu --noconfirm --needed archlinux-keyring arch-install-scripts
+          pacman -Q arch-install-scripts archlinux-keyring
+          pacman -Scc --noconfirm
+          TOOLS
+          test "$(docker inspect "$build" --format '{{.State.ExitCode}}')" = 0
+          # Export only the verified *tool* environment, never the final installed guest.
+          mkdir "$bootstrap"
+          docker export "$build" | sudo tar --numeric-owner --same-owner --same-permissions -xpf - -C "$bootstrap"
+          docker rm "$build"
+          # Native installer writes directly to a new ext4 regular-file-backed guest disk.
+          truncate -s 8G "$work/base.img"
+          mkfs.ext4 -F -L STOCKQA "$work/base.img"
+          test -f "$work/base.img" && test ! -L "$work/base.img"
+          cat >"$work/configure.sh" <<'CONFIGURE'
+          #!/bin/bash
+          set -euo pipefail
+          export LC_ALL=C.UTF-8
+          pacman-conf SigLevel
+          useradd -m -s /bin/bash qa-user
+          { printf 'qa-user:'; cat /tmp/stock-qa-password; } | chpasswd
+          rm -- /tmp/stock-qa-password
+          passwd -l root
+          test "$(id -u qa-user)" -ne 0
+          if id -nG qa-user | grep -qw wheel; then echo STOCK_QA_USER_ADMIN_FAIL; exit 1; fi
+          test -x /usr/bin/startplasma-wayland
+          test -s /usr/share/wayland-sessions/plasma.desktop
+          test -s /usr/share/sddm/themes/breeze/Main.qml
+          mkdir -p /etc/sddm.conf.d /etc/mkinitcpio.conf.d /usr/local/libexec
+          printf '%s\n' '[Theme]' 'Current=breeze' '[Autologin]' 'User=' 'Session=' 'Relogin=false' >/etc/sddm.conf.d/10-stock-qa-theme.conf
+          printf '%s\n' 'LABEL=STOCKQA / ext4 defaults 0 1' >/etc/fstab
+          # Explicit portable virtual hardware, not inherited host autodetection.
+          cat >/etc/mkinitcpio.conf.d/90-stock-reference.conf <<'INIT'
+          MODULES=(virtio_pci virtio_blk virtio_gpu)
+          HOOKS=(base systemd modconf kms keyboard sd-vconsole block filesystems fsck)
+          INIT
+          mkinitcpio -P
+          systemctl enable sddm.service
+          systemctl set-default graphical.target
+          # No SDDM drop-in, no autologin, no PAM changes.
+          test ! -d /etc/systemd/system/sddm.service.d
+          if test -f /etc/sddm.conf && grep -Eq '^[[:space:]]*User[[:space:]]*=[[:space:]]*[^[:space:]#]' /etc/sddm.conf; then echo STOCK_AUTOLOGIN_CONFIG_FAIL; exit 1; fi
+          test ! -e /tmp/stock-qa-password
+          truncate -s 0 /etc/machine-id
+          CONFIGURE
+          cat >"$work/observer.sh" <<'OBSERVE'
+          #!/bin/bash
+          set -eu
+          export LC_ALL=C SYSTEMD_COLORS=0 TERM=dumb
+          test -d /sys/firmware/efi
+          echo STOCK_UEFI_BOOT_CONFIRMED
+          case="$(cat /etc/stock-qa-greeter-type)"
+          diagnostics() {
+            echo "--- $1 ---"
+            systemctl show sddm.service getty@tty1.service autovt@tty1.service systemd-logind.service -p Id -p ActiveState -p SubState -p Result -p MainPID || true
+            cat /sys/class/tty/tty0/active || true
+            loginctl show-seat seat0 -p Id -p ActiveSession -p Sessions -p CanGraphical -p CanTTY || true
+            ps -eo pid=,ppid=,sid=,tty=,comm= | awk '$4=="tty1" || $5 ~ /^(sddm|kwin|Xorg|plasmashell|agetty)/' || true
+            loginctl list-sessions --no-legend || true
+            local sid
+            while read -r sid _; do
+              test -n "$sid" || continue
+              loginctl show-session "$sid" -p Name -p Class -p Type -p State -p Active -p VTNr -p Seat || true
+            done < <(loginctl list-sessions --no-legend)
+            journalctl -b --no-pager -u sddm.service -u systemd-logind.service -u getty@tty1.service -n 100 || true
+            journalctl -b --no-pager _COMM=sddm-helper -n 60 || true
+            journalctl -b --no-pager _COMM=kwin_wayland -n 40 || true
+            journalctl -b -k --no-pager | grep -Ei 'drm|virtio.*gpu|fbcon|simpledrm' | tail -60 || true
+            for status in /sys/class/drm/card*-*/status; do test ! -f "$status" || { printf '%s ' "$status"; cat "$status"; }; done
+          }
+          session_matches() {
+            local name="$1" kind="$2" class="$3" sid
+            while read -r sid _; do
+              test -n "$sid" || continue
+              test "$(loginctl show-session "$sid" -p Name --value)" = "$name" || continue
+              test "$(loginctl show-session "$sid" -p Class --value)" = "$class" || continue
+              test "$(loginctl show-session "$sid" -p Type --value)" = "$kind" || continue
+              test "$(loginctl show-session "$sid" -p Active --value)" = yes || continue
+              printf '%s\n' "$sid"; return 0
+            done < <(loginctl list-sessions --no-legend)
+            return 1
+          }
+          greeter_ready() {
+            systemctl is-active --quiet sddm.service &&
+            ps -u sddm -o comm= | grep -Eq '^sddm-greeter' &&
+            session_matches sddm "$case" greeter >/dev/null
+          }
+          # Independent observer only: never starts, waits on, or gates the SDDM unit.
+          for i in $(seq 1 90); do
+            if greeter_ready; then
+              if session_matches qa-user wayland user >/dev/null || pgrep -u qa-user -x plasmashell >/dev/null; then
+                echo STOCK_UNEXPECTED_PREAUTH_USER_SESSION_FAIL; echo STOCK_GREETER_READINESS_FAIL; exit 1
+              fi
+              echo STOCK_NO_PREAUTH_USER_SESSION_PASS
+              echo STOCK_SDDM_ACTIVE
+              diagnostics greeter_ready
+              echo STOCK_GREETER_PROCESS_AND_JOURNAL_READY
+              echo STOCK_GREETER_CAPTURE_READY
+              break
+            fi
+            if (( i % 15 == 1 )); then diagnostics "greeter_wait_$i"; fi
+            sleep 2
+          done
+          if ! greeter_ready; then diagnostics greeter_failed; echo STOCK_GREETER_READINESS_FAIL; exit 1; fi
+          for i in $(seq 1 120); do
+            if sid="$(session_matches qa-user wayland user)" &&
+               pgrep -u qa-user -x plasmashell >/dev/null &&
+               pgrep -u qa-user -x kwin_wayland >/dev/null; then
+              loginctl show-session "$sid" -p Name -p Class -p Type -p State -p Active -p VTNr
+              echo STOCK_AUTHENTICATED_KDE_WAYLAND_READY
+              break
+            fi
+            sleep 2
+          done
+          if ! sid="$(session_matches qa-user wayland user)" || ! pgrep -u qa-user -x plasmashell >/dev/null; then
+            diagnostics desktop_failed; echo STOCK_AUTHENTICATED_KDE_WAYLAND_FAIL; exit 1
+          fi
+          # Allow the host to capture a visible authenticated desktop; then request KDE's
+          # normal user-session logout API under the synthetic user's ordinary uid/gid.
+          sleep 35
+          uid="$(id -u qa-user)"
+          gid="$(id -g qa-user)"
+          test -S "/run/user/$uid/bus"
+          if ! timeout 15s setpriv --reuid "$uid" --regid "$gid" --init-groups -- busctl --address="unix:path=/run/user/$uid/bus" call org.kde.Shutdown /Shutdown org.kde.Shutdown logout; then
+            diagnostics logout_request_failed; echo STOCK_LOGOUT_FAIL; exit 1
+          fi
+          for i in $(seq 1 60); do
+            if ! loginctl show-session "$sid" >/dev/null 2>&1 && ! pgrep -u qa-user -x plasmashell >/dev/null && greeter_ready; then
+              diagnostics greeter_returned
+              echo STOCK_LOGOUT_PASS
+              echo STOCK_OBSERVATION_END
+              exit 0
+            fi
+            sleep 2
+          done
+          diagnostics logout_timeout
+          echo STOCK_LOGOUT_FAIL
+          exit 1
+          OBSERVE
+          bash -n "$work/configure.sh"
+          bash -n "$work/observer.sh"
+          cat >"$work/install-native.sh" <<'INSTALL_NATIVE'
+          #!/bin/bash
+          set -euo pipefail
+          work="$1"
+          bootstrap="$work/bootstrap"
+          test -d "$bootstrap" && test ! -L "$bootstrap"
+          test -f "$work/base.img" && test ! -L "$work/base.img"
+          # This script runs only in the hosted runner's private mount namespace.
+          mount --bind "$bootstrap" "$bootstrap"
+          trap 'umount -R "$bootstrap" || true' EXIT
+          mkdir -p "$bootstrap"/{dev,proc,sys,target,tmp}
+          mount --rbind /dev "$bootstrap/dev"
+          mount --make-rslave "$bootstrap/dev"
+          mount -t proc proc "$bootstrap/proc"
+          mount --rbind /sys "$bootstrap/sys"
+          mount --make-rslave "$bootstrap/sys"
+          mount -o loop "$work/base.img" "$bootstrap/target"
+          rm -f -- "$bootstrap/etc/resolv.conf"
+          cp -L /etc/resolv.conf "$bootstrap/etc/resolv.conf"
+          chroot "$bootstrap" /bin/bash -seuo pipefail <<'PACSTRAP'
+          export LC_ALL=C.UTF-8
+          pacman-conf SigLevel | tee /tmp/native-sig-policy
+          grep -q Required /tmp/native-sig-policy
+          ! grep -Eq 'Never|TrustAll' /tmp/native-sig-policy
+          pacstrap -K -c /target base linux mkinitcpio systemd sddm plasma-desktop plasma-workspace kwin wayland mesa xorg-server xorg-server-xwayland konsole layer-shell-qt
+          PACSTRAP
+          install -m 0700 "$work/configure.sh" "$bootstrap/target/tmp/configure.sh"
+          install -m 0600 "$work/credential-master" "$bootstrap/target/tmp/stock-qa-password"
+          chroot "$bootstrap" arch-chroot /target /bin/bash /tmp/configure.sh
+          rm "$bootstrap/target/tmp/configure.sh"
+          install -m 0755 "$work/observer.sh" "$bootstrap/target/usr/local/libexec/stock-qa-observe"
+          cat >"$bootstrap/target/etc/systemd/system/stock-guest-observe.service" <<'UNIT'
+          [Unit]
+          Description=Read-only stock guest graphics observation and synthetic logout
+          After=systemd-logind.service
+          [Service]
+          Type=simple
+          ExecStart=/usr/local/libexec/stock-qa-observe
+          StandardInput=null
+          StandardOutput=append:/dev/ttyS1
+          StandardError=inherit
+          Environment=TERM=dumb SYSTEMD_COLORS=0
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          chroot "$bootstrap" systemctl --root=/target enable stock-guest-observe.service
+          chroot "$bootstrap" arch-chroot /target pacman -Q >"$work/packages.txt"
+          chroot "$bootstrap" arch-chroot /target pacman -Qk sddm plasma-desktop plasma-workspace kwin
+          chroot "$bootstrap" arch-chroot /target pacman-conf SigLevel >"$work/target-signature-policy.txt"
+          grep -q Required "$work/target-signature-policy.txt"
+          ! grep -Eq 'Never|TrustAll' "$work/target-signature-policy.txt"
+          stat -c '%n %u:%g %a' "$bootstrap/target" "$bootstrap/target/tmp" "$bootstrap/target/usr/lib/sddm/sddm-helper" >"$work/native-stat.txt"
+          cp "$bootstrap/target/boot/vmlinuz-linux" "$work/kernel"
+          cp "$bootstrap/target/boot/initramfs-linux.img" "$work/initramfs"
+          cp "$bootstrap/target/usr/lib/systemd/boot/efi/systemd-bootx64.efi" "$work/bootx64.efi"
+          chown --reference="$work" "$work"/{packages.txt,target-signature-policy.txt,native-stat.txt,kernel,initramfs,bootx64.efi}
+          chmod 0644 "$work"/{packages.txt,target-signature-policy.txt,native-stat.txt,kernel,initramfs,bootx64.efi}
+          sync
+          umount -R "$bootstrap"
+          trap - EXIT
+          INSTALL_NATIVE
+          bash -n "$work/install-native.sh"
+          sudo unshare --mount --propagation private /bin/bash "$work/install-native.sh" "$work"
+          test -z "$(findmnt -rn -o TARGET | grep -F "$bootstrap" || true)"
+          sudo rm -rf -- "$bootstrap"
+          e2fsck -fn "$work/base.img"
+          cp "$work"/{packages.txt,target-signature-policy.txt,native-stat.txt} "$CAPTURE_ROOT/"
+          sha256sum "$CAPTURE_ROOT/packages.txt"
+          echo STOCK_NATIVE_EXT4_INSTALL_PASS
+          # Common ESP; both guest boots use identical kernel, initramfs, package manifest.
+          truncate -s 520M "$work/esp-disk.img"
+          truncate -s 512M "$work/esp-fat.img"
+          sgdisk --clear --new=1:2048:+512M --typecode=1:ef00 "$work/esp-disk.img"
+          mkfs.vfat -F 32 -n STOCKESP "$work/esp-fat.img"
+          mmd -i "$work/esp-fat.img" ::/EFI ::/EFI/BOOT ::/loader ::/loader/entries
+          mcopy -i "$work/esp-fat.img" "$work/bootx64.efi" ::/EFI/BOOT/BOOTX64.EFI
+          mcopy -i "$work/esp-fat.img" "$work/kernel" ::/vmlinuz-linux
+          mcopy -i "$work/esp-fat.img" "$work/initramfs" ::/initramfs-linux.img
+          printf '%s\n' 'default stock.conf' 'timeout 1' >"$work/loader.conf"
+          printf '%s\n' 'title Stock Arch KDE reference' 'linux /vmlinuz-linux' 'initrd /initramfs-linux.img' 'options root=LABEL=STOCKQA rw console=tty0' >"$work/stock.conf"
+          mcopy -i "$work/esp-fat.img" "$work/loader.conf" ::/loader/loader.conf
+          mcopy -i "$work/esp-fat.img" "$work/stock.conf" ::/loader/entries/stock.conf
+          fsck.fat -n "$work/esp-fat.img"
+          dd if="$work/esp-fat.img" of="$work/esp-disk.img" bs=512 seek=2048 conv=notrunc status=none
+          sgdisk --verify "$work/esp-disk.img"
+          rm "$work"/{esp-fat.img,kernel,initramfs,bootx64.efi}
+          # Case edit on pristine base, runtime writes stay in disposable qcow2 overlay.
+          mkdir "$work/case-mount"
+          cat >"$work/set-case.sh" <<'CASE_SCRIPT'
+          #!/bin/bash
+          set -euo pipefail
+          root="$1/case-mount"
+          case="$2"
+          mount -o loop "$1/base.img" "$root"
+          trap 'umount "$root"' EXIT
+          printf '%s\n' "$case" >"$root/etc/stock-qa-greeter-type"
+          printf '%s\n' '[General]' "DisplayServer=$case" >"$root/etc/sddm.conf.d/20-stock-qa-mode.conf"
+          if [[ "$case" == wayland ]]; then
+            cat >>"$root/etc/sddm.conf.d/20-stock-qa-mode.conf" <<'WAYLAND'
+          GreeterEnvironment=QT_WAYLAND_SHELL_INTEGRATION=layer-shell
+          [Wayland]
+          CompositorCommand=kwin_wayland --drm --no-lockscreen --no-global-shortcuts --locale1
+          WAYLAND
+          fi
+          sha256sum "$root/etc/sddm.conf.d/20-stock-qa-mode.conf"
+          umount "$root"
+          trap - EXIT
+          CASE_SCRIPT
+          bash -n "$work/set-case.sh"
+          basework="$work"
+          run_case() (
+            set -euo pipefail
+            variant="$1"
+            work="$basework/$variant"
+            mkdir -m700 "$work"
+            export CAPTURE_DIR="$CAPTURE_ROOT/$variant"
+            mkdir -m700 "$CAPTURE_DIR"
+            qpid=""
+            case_cleanup() {
+              if [[ -n "$qpid" ]]; then kill "$qpid" 2>/dev/null || true; wait "$qpid" 2>/dev/null || true; fi
+              if test -f "$work/serial.log"; then cp "$work/serial.log" "$CAPTURE_DIR/guest-observation.log"; fi
+              if test -f "$work/kernel-console.log"; then cp "$work/kernel-console.log" "$CAPTURE_DIR/firmware-serial.log"; fi
+              if test -f "$work/qemu.log"; then cp "$work/qemu.log" "$CAPTURE_DIR/qemu.log"; fi
+              rm -rf -- "$work"
+            }
+            trap case_cleanup EXIT
+            sudo unshare --mount --propagation private /bin/bash "$basework/set-case.sh" "$basework" "$variant"
+            qemu-img create -f qcow2 -F raw -b "$basework/base.img" "$work/stock.qcow2"
+            cp "$basework/credential-master" "$work/credential"
+            cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/vars.fd"
+            qemu-system-x86_64 -machine q35,accel=tcg -cpu max -smp 2 -m 4096 \
+              -nodefaults -display none -device virtio-vga \
+              -device qemu-xhci -device usb-tablet -device usb-kbd \
+              -device virtio-rng-pci -nic none -monitor none -no-reboot \
+              -serial "file:$work/kernel-console.log" -serial "file:$work/serial.log" -qmp "unix:$work/qmp.sock,server=on,wait=off" \
+              -drive "if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd" \
+              -drive "if=pflash,format=raw,unit=1,file=$work/vars.fd" \
+              -drive "if=none,id=esp,format=raw,file=$basework/esp-disk.img,readonly=on" \
+              -device virtio-blk-pci,drive=esp,bootindex=1 \
+              -drive "file=$work/stock.qcow2,format=qcow2,if=virtio" \
+              -sandbox on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny \
+              >"$work/qemu.log" 2>&1 &
+            qpid=$!
+          WORK="$work" /usr/bin/python3 - <<'PY'
+          import hashlib, json, os, pathlib, socket, time
+          from PIL import Image
+          work = pathlib.Path(os.environ["WORK"])
+          cap = pathlib.Path(os.environ["CAPTURE_DIR"])
+          deadline = time.monotonic() + 480
+          started = time.monotonic()
+          for _ in range(120):
+              if (work / "qmp.sock").exists():
+                  break
+              time.sleep(0.25)
+          sock = socket.socket(socket.AF_UNIX)
+          sock.settimeout(10)
+          sock.connect(str(work / "qmp.sock"))
+          stream = sock.makefile("rwb")
+          def read():
+              raw = stream.readline()
+              if not raw:
+                  raise RuntimeError("QMP disconnected")
+              return json.loads(raw)
+          def call(command, args=None):
+              req = {"execute": command}
+              if args is not None:
+                  req["arguments"] = args
+              stream.write(json.dumps(req).encode() + b"\n")
+              stream.flush()
+              while True:
+                  reply = read()
+                  if "error" in reply:
+                      raise RuntimeError(reply["error"])
+                  if "return" in reply:
+                      return reply["return"]
+          greeting = read()
+          assert "QMP" in greeting
+          call("qmp_capabilities")
+          samples = []
+          index = 0
+          observed = None
+          visible_after_marker = 0
+          final_fractions = []
+          qualified_frame = False
+          while time.monotonic() < deadline:
+              frame = work / "frame.ppm"
+              frame.unlink(missing_ok=True)
+              call("screendump", {"filename": str(frame)})
+              data = frame.read_bytes()
+              if not data.startswith(b"P6\n"):
+                  raise RuntimeError("invalid real framebuffer capture")
+              h = hashlib.sha256(data).hexdigest()
+              # QEMU P6 data has dimensions and maxval; inspect the actual RGB payload.
+              import re
+              header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+(255)\s", data)
+              if not header:
+                  raise RuntimeError("unsupported PPM header")
+              width, height = (int(header.group(i)) for i in (1, 2))
+              pixels = memoryview(data)[header.end():]
+              if len(pixels) != width*height*3:
+                  raise RuntimeError("invalid RGB payload size")
+              sample = range(0, len(pixels), 3*17)
+              non_dark = sum(max(pixels[i:i+3]) > 24 for i in sample) / len(sample)
+              final_fractions.append(round(non_dark, 4))
+              # Native, unscaled QMP evidence; deliberately sparse for diagnosis.
+              image = cap / f"frame-{index:04d}.png"
+              with Image.open(frame) as im:
+                  assert im.size==(width,height)
+                  im.save(image)
+              if not samples or h != samples[-1]:
+                  print("FRAME", index, len(data), h, flush=True)
+                  samples.append(h)
+              with (cap / "capture-timing.jsonl").open("a") as out:
+                  out.write(json.dumps({"index": index, "elapsed_s": round(time.monotonic()-started, 3),
+                                        "framebuffer_sha256": h, "width": width, "height": height,
+                                        "sampled_non_dark_rgb_fraction": round(non_dark, 4)}) + "\n")
+              index += 1
+              serial = work / "serial.log"
+              # Process/journal marker alone is not a visible-greeter gate.
+              if serial.exists() and any(marker in serial.read_bytes() for marker in (b"STOCK_GREETER_READINESS_FAIL",b"STOCK_PREFLIGHT_FAIL=",b"STOCK_SIGNAL_TRACE_STOP_FAIL")):
+                  break
+              if serial.exists() and b"STOCK_GREETER_CAPTURE_READY" in serial.read_bytes():
+                  if observed is None:
+                      observed = time.monotonic()
+                  # The SDDM process/journal marker alone can coincide with a
+                  # black framebuffer. Wait for 2 real nonblack samples.
+                  visible_after_marker = visible_after_marker + 1 if non_dark >= .05 else 0
+                  if visible_after_marker >= 2 and time.monotonic()-observed >= 5:
+                      qualified_frame=True
+                      break
+                  if time.monotonic()-observed >= 90:
+                      print("GREETER_DISPLAY_NOT_VISIBLE_WITHIN_90S",flush=True)
+                      break
+              time.sleep(4)
+          print("REAL_FRAMEBUFFER_DISTINCT_TRANSITIONS", len(samples))
+          print("LAST_5_SAMPLED_NON_DARK_RGB_FRACTIONS", final_fractions[-5:])
+          print("Brightness describes pixels only; it is not visual greeter recognition.")
+          stream.close()
+          sock.close()
+          assert qualified_frame,"no visibly nonblack native framebuffer after greeter marker; no authentication attempted"
+          with Image.open(frame) as im:
+              im.save(cap/"greeter-framebuffer.png")
+          PY
+          WORK="$work" /usr/bin/python3 - <<'LOGIN'
+          import json, os, pathlib, re, socket, time
+          from PIL import Image
+          work=pathlib.Path(os.environ["WORK"])
+          secret_path=work/"credential"
+          password=secret_path.read_text().strip()
+          secret_path.unlink()
+          if not re.fullmatch(r"[a-f0-9]{32}",password):
+              raise RuntimeError("invalid ephemeral credential format")
+          sock=socket.socket(socket.AF_UNIX)
+          sock.settimeout(10)
+          sock.connect(str(work/"qmp.sock"))
+          stream=sock.makefile("rwb")
+          def read():
+              raw=stream.readline()
+              if not raw: raise RuntimeError("QMP disconnected")
+              return json.loads(raw)
+          def call(command,args=None):
+              req={"execute":command}
+              if args is not None: req["arguments"]=args
+              stream.write(json.dumps(req).encode()+b"\n"); stream.flush()
+              while True:
+                  reply=read()
+                  # Do not log request/response payload during secret entry.
+                  if "error" in reply: raise RuntimeError("QMP input command failed")
+                  if "return" in reply: return reply["return"]
+          assert "QMP" in read()
+          call("qmp_capabilities")
+          def click(x,y):
+              move=[{"type":"abs","data":{"axis":"x","value":round(x*32767)}},
+                    {"type":"abs","data":{"axis":"y","value":round(y*32767)}}]
+              call("input-send-event",{"events":move})
+              call("input-send-event",{"events":[{"type":"btn","data":{"button":"left","down":True}}]})
+              call("input-send-event",{"events":[{"type":"btn","data":{"button":"left","down":False}}]})
+          def private_frame():
+              path=work/"private-auth.ppm"
+              path.unlink(missing_ok=True)
+              call("screendump",{"filename":str(path)})
+              im=Image.open(path).convert("RGB")
+              path.unlink()
+              return im
+          # Prior stock Breeze greeter used one synthetic account and centered password box.
+          # Wake the greeter before verifying that the expected light input is visible.
+          click(0.48,0.605)
+          time.sleep(2)
+          frame=private_frame()
+          w,h=frame.size
+          field=frame.crop((int(w*.40),int(h*.59),int(w*.57),int(h*.62)))
+          px=list(field.getdata())
+          brightness=sum(min(rgb)>215 for rgb in px)/max(1,len(px))
+          if brightness < .55:
+              raise RuntimeError("expected stock password field not visually located; no credential entered")
+          click(.48,.605)
+          # Normal keyboard input to the existing protected SDDM password control.
+          for char in password:
+              call("send-key",{"keys":[{"type":"qcode","data":char}],"hold-time":50})
+              time.sleep(.09)
+          password=None
+          call("send-key",{"keys":[{"type":"qcode","data":"ret"}],"hold-time":100})
+          stream.close(); sock.close()
+          # No screenshots are taken or published until actual ordinary-user Wayland session is verified.
+          deadline=time.monotonic()+180
+          while time.monotonic()<deadline:
+              log=(work/"serial.log").read_bytes()
+              if b"STOCK_AUTHENTICATED_KDE_WAYLAND_READY" in log:
+                  print("AUTHENTICATED_WAYLAND_SESSION_MARKER_CONFIRMED")
+                  break
+              if b"STOCK_AUTHENTICATED_KDE_WAYLAND_FAIL" in log:
+                  raise RuntimeError("ordinary user desktop readiness failed")
+              time.sleep(2)
+          else:
+              raise RuntimeError("ordinary user desktop readiness timeout")
+          LOGIN
+          WORK="$work" /usr/bin/python3 - <<'DESKTOP'
+          import json, os, pathlib, socket, time
+          from PIL import Image, ImageChops
+          work=pathlib.Path(os.environ["WORK"])
+          cap=pathlib.Path(os.environ["CAPTURE_DIR"])
+          time.sleep(8)
+          sock=socket.socket(socket.AF_UNIX)
+          sock.settimeout(10)
+          sock.connect(str(work/"qmp.sock"))
+          f=sock.makefile("rwb")
+          assert "QMP" in json.loads(f.readline())
+          def call(command,args=None):
+              req={"execute":command}
+              if args is not None: req["arguments"]=args
+              f.write(json.dumps(req).encode()+b"\n"); f.flush()
+              while True:
+                  reply=json.loads(f.readline())
+                  if "error" in reply: raise RuntimeError("desktop QMP capture failed")
+                  if "return" in reply: return reply["return"]
+          call("qmp_capabilities")
+          path=work/"desktop.ppm"
+          call("screendump",{"filename":str(path)})
+          f.close(); sock.close()
+          im=Image.open(path).convert("RGB")
+          im.save(cap/"desktop-framebuffer.png")
+          r,g,b=im.split()
+          maxima=ImageChops.lighter(ImageChops.lighter(r,g),b)
+          fraction=sum(maxima.histogram()[25:])/(im.width*im.height)
+          report={"native_size":list(im.size),"non_dark_fraction":fraction}
+          (cap/"desktop-framebuffer.json").write_text(json.dumps(report,indent=2))
+          print("REAL_NATIVE_DESKTOP",report,flush=True)
+          assert fraction>=.05,"Wayland session marker present but actual desktop not visibly rendered"
+          DESKTOP
+            # Wait for the ordinary KDE logout and return of actual greeter.
+            for i in $(seq 1 100); do
+              if grep -Fq STOCK_LOGOUT_PASS "$work/serial.log"; then break; fi
+              if grep -Fq STOCK_LOGOUT_FAIL "$work/serial.log"; then exit 1; fi
+              sleep 2
+            done
+            grep -F STOCK_LOGOUT_PASS "$work/serial.log"
+            grep -F STOCK_OBSERVATION_END "$work/serial.log"
+          WORK="$work" /usr/bin/python3 - <<'RETURNED_GREETER'
+          import json, os, pathlib, socket, time
+          from PIL import Image, ImageChops
+          work=pathlib.Path(os.environ["WORK"])
+          cap=pathlib.Path(os.environ["CAPTURE_DIR"])
+          time.sleep(8)
+          sock=socket.socket(socket.AF_UNIX)
+          sock.settimeout(10)
+          sock.connect(str(work/"qmp.sock"))
+          f=sock.makefile("rwb")
+          assert "QMP" in json.loads(f.readline())
+          def call(command,args=None):
+              req={"execute":command}
+              if args is not None: req["arguments"]=args
+              f.write(json.dumps(req).encode()+b"\n"); f.flush()
+              while True:
+                  reply=json.loads(f.readline())
+                  if "error" in reply: raise RuntimeError("returned greeter QMP capture failed")
+                  if "return" in reply: return reply["return"]
+          call("qmp_capabilities")
+          path=work/"returned-greeter.ppm"
+          call("screendump",{"filename":str(path)})
+          f.close(); sock.close()
+          im=Image.open(path).convert("RGB")
+          im.save(cap/"returned-greeter-framebuffer.png")
+          r,g,b=im.split()
+          maxima=ImageChops.lighter(ImageChops.lighter(r,g),b)
+          fraction=sum(maxima.histogram()[25:])/(im.width*im.height)
+          report={"native_size":list(im.size),"non_dark_fraction":fraction}
+          (cap/"returned-greeter-framebuffer.json").write_text(json.dumps(report,indent=2))
+          print("REAL_NATIVE_RETURNED_GREETER",report,flush=True)
+          assert fraction>=.05,"logout marker present but greeter not visibly rendered"
+          RETURNED_GREETER
+            echo "STOCK_REFERENCE_CASE_PASS $variant"
+          )
+          # Run both cases even if one fails; preserve per-case evidence and real status.
+          # Invoke a subshell with set -e (do not use it as an if-condition).
+          set +e
+          run_case x11
+          x11rc=$?
+          run_case wayland
+          waylandrc=$?
+          set -e
+          printf 'X11_RC=%s\nWAYLAND_RC=%s\n' "$x11rc" "$waylandrc" | tee "$CAPTURE_ROOT/results.txt"
+          test "$x11rc" -eq 0 && test "$waylandrc" -eq 0
+
+      - name: Upload generic reference evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: stock-arch-kde-native-reference
+          path: ${{ runner.temp }}/stock-kde-reference-captures/
+          if-no-files-found: warn
+          retention-days: 1
