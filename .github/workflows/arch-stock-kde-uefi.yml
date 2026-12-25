@@ -1,4 +1,4 @@
-name: Stock Arch KDE VM rootfs and VT signal qualification
+name: Stock Arch KDE VM comparison B without Plymouth
 on:
   workflow_dispatch:
   push:
@@ -60,7 +60,7 @@ jobs:
           command -v qemu-system-x86_64
           export CAPTURE_DIR="$RUNNER_TEMP/stock-kde-uefi-captures"
           mkdir -m700 "$CAPTURE_DIR"
-          printf "%s\n" "Diagnostic stock guest only: rootfs inode/preflight and guest signal metadata; SDDM Wayland greeter with KWin, QEMU headless virtio-vga native QMP PNGs. Diagnostic preflight adds ordering and may perturb timing, sampled approximately every four seconds, no video/FPS claims. No credential entry is recorded; visual greeter status requires actual nonblack pixels and password field. No private Aurora assets or real host state." >"$CAPTURE_DIR/README.txt"
+          printf "%s\n" "Diagnostic stock comparator B (Plymouth inactive): same rootfs inode/preflight and guest signal metadata; SDDM Wayland greeter with KWin, QEMU headless virtio-vga native QMP PNGs. Diagnostic preflight adds ordering and may perturb timing, sampled approximately every four seconds, no video/FPS claims. No credential entry is recorded; visual greeter status requires actual nonblack pixels and password field. No private Aurora assets or real host state." >"$CAPTURE_DIR/README.txt"
           test -s /usr/share/OVMF/OVMF_CODE_4M.fd
           test -s /usr/share/OVMF/OVMF_VARS_4M.fd
           cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/vars.fd"
@@ -78,6 +78,48 @@ jobs:
           pacman -Syu --noconfirm --needed archlinux-keyring
           pacman -Syu --noconfirm --needed base linux mkinitcpio systemd plymouth sddm plasma-desktop plasma-workspace kwin wayland mesa xorg-server xorg-server-xwayland konsole layer-shell-qt
           pacman -Q linux plymouth sddm plasma-desktop plasma-workspace kwin
+          # Controlled comparison with A run 51747420451. The image digest and
+          # official signature policy are unchanged. Abort on any listed drift;
+          # do not downgrade or bypass package verification to force a match.
+          cat >/tmp/stock-A-critical-versions <<'A_VERSIONS'
+          linux 7.3.10.arch1-1
+          mkinitcpio 42.2-1
+          plymouth 26.134.222-3
+          systemd 263-1
+          systemd-libs 263-1
+          pam 1.7.4-1
+          sddm 0.21.0-7
+          plasma-desktop 6.8.4-1
+          plasma-workspace 6.8.4-1
+          kwin 6.8.4-3
+          qt6-base 6.12.1-2
+          qt6-declarative 6.12.1-1
+          layer-shell-qt 6.8.4-1
+          mesa 1:26.3.3-1
+          wayland 1.26.0-1
+          libdrm 2.4.134-1
+          libinput 1.33.1-1
+          xorg-server 26.1.0-4
+          xorg-xwayland 26.1.0-1
+          konsole 26.12.0-1
+          breeze 6.8.4-1
+          breeze-cursors 6.8.4-1
+          breeze-icons 6.33.0-1
+          plasma-integration 6.8.4-1
+          A_VERSIONS
+          while read -r pkg version; do
+            actual="$(pacman -Q "$pkg")"
+            printf 'COMPARATOR_B_VERSION %s\n' "$actual"
+            if [[ "$actual" != "$pkg $version" ]]; then
+              echo "STOCK_COMPARISON_VERSION_DRIFT expected=$pkg $version"; exit 1
+            fi
+          done </tmp/stock-A-critical-versions
+          echo STOCK_COMPARISON_CRITICAL_VERSIONS_PASS
+          # Complete B package manifest for subsequent controlled tests; no
+          # claim of identical unlisted dependency versions from A's log.
+          install -d /usr/local/share/stock-qa
+          pacman -Q > /usr/local/share/stock-qa/comparator-B-packages.txt
+          sha256sum /usr/local/share/stock-qa/comparator-B-packages.txt
           pacman -Qk linux plymouth sddm plasma-desktop plasma-workspace kwin
           # Never auto-login. Normal ephemeral non-administrative account; password not printed.
           useradd -m -s /bin/bash qa-user
@@ -121,17 +163,21 @@ jobs:
           plymouth-set-default-theme spinner
           cat > /etc/mkinitcpio.conf.d/99-stock-guest.conf <<'INIT'
           MODULES=(virtio_pci virtio_blk virtio_gpu)
-          HOOKS=(base systemd modconf kms keyboard sd-vconsole plymouth block filesystems fsck)
+          # Comparator B only: the signed Plymouth package/theme remains installed,
+          # but its initramfs hook is excluded; all other hooks stay identical.
+          HOOKS=(base systemd modconf kms keyboard sd-vconsole block filesystems fsck)
           INIT
           # Cross-guest build cannot autodetect guest hardware in the container.
           mkinitcpio -P
           test -s /usr/lib/systemd/boot/efi/systemd-bootx64.efi
           test -s /boot/vmlinuz-linux
           test -s /boot/initramfs-linux.img
-          lsinitcpio /boot/initramfs-linux.img | grep -E 'plymouthd|plymouth' > /tmp/plymouth-initramfs-files.txt
-          test -s /tmp/plymouth-initramfs-files.txt
-          grep -F spinner /tmp/plymouth-initramfs-files.txt
-          cat /tmp/plymouth-initramfs-files.txt
+          lsinitcpio /boot/initramfs-linux.img > /tmp/comparator-B-initramfs-files.txt
+          test -s /tmp/comparator-B-initramfs-files.txt
+          if grep -E '(^|/)plymouth[^/]*(/|$)' /tmp/comparator-B-initramfs-files.txt; then
+            echo STOCK_COMPARISON_PLYMOUTH_IN_INITRAMFS_FAIL; exit 1
+          fi
+          echo STOCK_COMPARISON_INITRAMFS_WITHOUT_PLYMOUTH_PASS
           # Fixed stock paths and numeric inode metadata only; no private data.
           install -d /usr/local/share/stock-qa /usr/local/libexec
           : > /usr/local/share/stock-qa/prepack-stat.tsv
@@ -154,6 +200,21 @@ jobs:
           trap 'rc=$?; if (( rc != 0 )); then echo "STOCK_PREFLIGHT_FAIL=$rc"; fi' EXIT
           test -d /sys/firmware/efi
           test "$(findmnt -n -o LABEL /)" = STOCKQA
+          # Prove comparator B really booted without Plymouth, rather than only
+          # assuming the kernel option worked. Unit ExecMain timestamps persist
+          # even if a oneshot exited, unlike checking only ActiveState.
+          read -ra cmdline </proc/cmdline
+          printf 'COMPARATOR_B_CMDLINE %s\n' "${cmdline[*]}"
+          if ! printf '%s\n' "${cmdline[@]}" | grep -Fxq 'plymouth.enable=0'; then echo STOCK_COMPARISON_CMDLINE_FAIL; exit 1; fi
+          if printf '%s\n' "${cmdline[@]}" | grep -Exq 'quiet|splash'; then echo STOCK_COMPARISON_CMDLINE_FAIL; exit 1; fi
+          if pgrep -x plymouthd >/dev/null || test -e /run/plymouth/pid; then echo STOCK_COMPARISON_DAEMON_ACTIVE_FAIL; exit 1; fi
+          for unit in plymouth-start.service plymouth-quit.service plymouth-quit-wait.service; do
+            systemctl show "$unit" -p Id -p ActiveState -p SubState -p ConditionResult -p ExecMainStartTimestampMonotonic || true
+          done
+          started="$(systemctl show plymouth-start.service -p ExecMainStartTimestampMonotonic --value)"
+          if [[ "$started" != 0 ]]; then echo STOCK_COMPARISON_PLYMOUTH_START_NOT_PROVEN_INACTIVE_FAIL; exit 1; fi
+          journalctl -b --no-pager -u plymouth-start.service -u plymouth-quit.service -n 40 || true
+          echo STOCK_COMPARISON_PLYMOUTH_INACTIVE_BEFORE_SDDM
           IFS=: read -r account _ uid gid _ home shell < <(getent passwd sddm)
           test "$account" = sddm
           test "$home" = /var/lib/sddm
@@ -380,6 +441,12 @@ jobs:
           done < <(loginctl list-sessions --no-legend)
           echo '--- Plymouth, SDDM and display-manager journal ---'
           journalctl -b --no-pager -u plymouth-start.service -u plymouth-quit.service -u sddm.service -n 180
+          # Confirm it remained inactive throughout SDDM startup/observation.
+          started="$(systemctl show plymouth-start.service -p ExecMainStartTimestampMonotonic --value)"
+          if [[ "$started" != 0 ]] || pgrep -x plymouthd >/dev/null || test -e /run/plymouth/pid; then
+            echo STOCK_COMPARISON_PLYMOUTH_INACTIVE_FAIL; echo STOCK_GREETER_READINESS_FAIL; exit 1
+          fi
+          echo STOCK_COMPARISON_PLYMOUTH_INACTIVE_DURING_SDDM
           echo '--- Kernel graphics diagnostics ---'
           journalctl -b -k --no-pager | grep -Ei 'drm|virtio.*gpu|fbcon|simpledrm' | tail -100 || true
           echo '--- Xorg/KWin journal and stock Xorg logs ---'
@@ -484,6 +551,8 @@ jobs:
           docker cp "$work/credential" "$build:/tmp/stock-qa-password"
           docker start -ai "$build" < "$work/build.sh"
           test "$(docker inspect "$build" --format '{{.State.ExitCode}}')" = 0
+          docker cp "$build:/usr/local/share/stock-qa/comparator-B-packages.txt" "$CAPTURE_DIR/comparator-B-packages.txt"
+          docker cp "$build:/tmp/comparator-B-initramfs-files.txt" "$CAPTURE_DIR/comparator-B-initramfs-files.txt"
           docker cp "$build:/boot/vmlinuz-linux" "$work/kernel"
           docker cp "$build:/boot/initramfs-linux.img" "$work/initramfs"
           docker cp "$build:/usr/lib/systemd/boot/efi/systemd-bootx64.efi" "$work/bootx64.efi"
@@ -501,7 +570,7 @@ jobs:
           mcopy -i "$work/esp-fat.img" "$work/kernel" ::/vmlinuz-linux
           mcopy -i "$work/esp-fat.img" "$work/initramfs" ::/initramfs-linux.img
           printf '%s\n' 'default stock.conf' 'timeout 1' >"$work/loader.conf"
-          printf '%s\n' 'title Stock Arch KDE QA' 'linux /vmlinuz-linux' 'initrd /initramfs-linux.img' 'options root=LABEL=STOCKQA rw console=tty0 quiet splash' >"$work/stock.conf"
+          printf '%s\n' 'title Stock Arch KDE QA (B without Plymouth)' 'linux /vmlinuz-linux' 'initrd /initramfs-linux.img' 'options root=LABEL=STOCKQA rw console=tty0 plymouth.enable=0' >"$work/stock.conf"
           mcopy -i "$work/esp-fat.img" "$work/loader.conf" ::/loader/loader.conf
           mcopy -i "$work/esp-fat.img" "$work/stock.conf" ::/loader/entries/stock.conf
           fsck.fat -n "$work/esp-fat.img"
@@ -522,6 +591,9 @@ jobs:
               grep -q Required /tmp/signature-policy.txt
               if grep -Eq "Never|TrustAll" /tmp/signature-policy.txt; then exit 1; fi
               pacman -Syu --noconfirm --needed archlinux-keyring e2fsprogs libarchive gzip </dev/null >&2
+              test "$(pacman -Q e2fsprogs)" = "e2fsprogs 1.47.4-1"
+              test "$(pacman -Q libarchive)" = "libarchive 3.8.12-2"
+              echo STOCK_COMPARISON_PACKER_VERSIONS_PASS >&2
               mkdir /tmp/mkfixture
               printf "test" >/tmp/mkfixture/content
               tar -C /tmp/mkfixture -cf - . | mke2fs -t ext4 -F -d - /tmp/probe.img 32M >&2
@@ -677,6 +749,8 @@ jobs:
           PY
           # Ordinary protected login is only attempted after two visible QMP
           # samples, successful greeter marker and existing password-field check.
+          grep -F STOCK_COMPARISON_PLYMOUTH_INACTIVE_BEFORE_SDDM "$work/serial.log"
+          grep -F STOCK_COMPARISON_PLYMOUTH_INACTIVE_DURING_SDDM "$work/serial.log"
           grep -F STOCK_WAYLAND_GREETER_SESSION_READY "$work/serial.log"
           grep -F STOCK_GREETER_CAPTURE_READY "$work/serial.log"
           # No video, screenshot, or QMP recording during credential entry.
@@ -806,6 +880,7 @@ jobs:
           path: ${{ runner.temp }}/stock-kde-uefi-captures/
           if-no-files-found: warn
           retention-days: 1
+
 
 
 
