@@ -283,21 +283,54 @@ jobs:
           printf '%s\n' '--- tool NoExtract / NoUpgrade policy ---'
           pacman-conf NoExtract || true
           pacman-conf NoUpgrade || true
+          # pacman-conf normalizes SigLevel to Package*/Database* tokens.
+          # An empty repository result means no override, not an unsigned repo:
+          # its effective signature policy inherits the validated global options.
+          policy_tokens() { awk '{for (i=1; i<=NF; i++) print $i}'; }
+          safe_policy_tokens() {
+            local token
+            while IFS= read -r token; do
+              case "$token" in
+                PackageRequired|PackageTrustedOnly|DatabaseRequired|DatabaseOptional|DatabaseTrustedOnly) ;;
+                *) printf 'STOCK_SIGLEVEL_UNSAFE_OR_UNKNOWN %s\n' "$token"; return 1 ;;
+              esac
+            done <<<"$1"
+          }
           check_signature_policy() {
-            local conf="$1" repo policy repos
-            policy="$(pacman-conf --config "$conf" SigLevel)"
-            printf '%s\n' "$policy"
-            grep -Eq '(^|[[:space:]])(Required|PackageRequired)([[:space:]]|$)' <<<"$policy"
-            if grep -Eq '(^|[[:space:]])(Never|TrustAll|Optional|PackageOptional|PackageNever|PackageTrustAll)([[:space:]]|$)' <<<"$policy"; then return 1; fi
-            repos="$(pacman-conf --config "$conf" --repo-list)"
+            local conf="$1" repo raw global override repos db_required=0
+            raw="$(pacman-conf --config "$conf" SigLevel)" || return 1
+            global="$(policy_tokens <<<"$raw")"
+            printf 'GLOBAL SIGLEVEL\n%s\n' "$global"
+            test -n "$global" || return 1
+            safe_policy_tokens "$global" || return 1
+            grep -Fxq PackageRequired <<<"$global" || return 1
+            grep -Fxq PackageTrustedOnly <<<"$global" || return 1
+            grep -Fxq DatabaseTrustedOnly <<<"$global" || return 1
+            if grep -Fxq DatabaseRequired <<<"$global"; then
+              db_required=1
+              if grep -Fxq DatabaseOptional <<<"$global"; then return 1; fi
+            else
+              grep -Fxq DatabaseOptional <<<"$global" || return 1
+            fi
+            repos="$(pacman-conf --config "$conf" --repo-list)" || return 1
             grep -Fxq core <<<"$repos" && grep -Fxq extra <<<"$repos" || return 1
-            while read -r repo; do
+            while IFS= read -r repo; do
               [[ "$repo" == core || "$repo" == extra || "$repo" == multilib ]] || return 1
-              policy="$(pacman-conf --config "$conf" --repo "$repo" SigLevel)"
-              printf 'REPOSITORY %s SIGLEVEL %s\n' "$repo" "$policy"
-              grep -Eq '(^|[[:space:]])(Required|PackageRequired)([[:space:]]|$)' <<<"$policy" || return 1
-              if grep -Eq '(^|[[:space:]])(Never|TrustAll|Optional|PackageOptional|PackageNever|PackageTrustAll)([[:space:]]|$)' <<<"$policy"; then return 1; fi
+              raw="$(pacman-conf --config "$conf" --repo "$repo" SigLevel)" || return 1
+              override="$(policy_tokens <<<"$raw")"
+              if [[ -z "$override" ]]; then
+                printf 'REPOSITORY %s SIGLEVEL INHERITS_VERIFIED_GLOBAL\n' "$repo"
+                continue
+              fi
+              printf 'REPOSITORY %s SIGLEVEL OVERRIDE\n%s\n' "$repo" "$override"
+              safe_policy_tokens "$override" || return 1
+              # Partial explicit overrides inherit unspecified global bits.
+              # Never accept weaker package or database verification.
+              if grep -Fxq DatabaseOptional <<<"$override"; then
+                if (( db_required )) || grep -Fxq DatabaseRequired <<<"$override"; then return 1; fi
+              fi
             done <<<"$repos"
+            echo STOCK_EFFECTIVE_SIGNATURE_POLICY_PASS
           }
           check_signature_policy /etc/pacman.conf
           pacman -Sp --print-format '%l' pacman >/tmp/stock-pacman-urls
