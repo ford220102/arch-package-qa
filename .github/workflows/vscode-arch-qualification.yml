@@ -189,12 +189,34 @@ jobs:
           pacman-key --add "$work/ci-key.pub"
           pacman-key --lsign-key "$fpr"
           # Limit compression to one worker. Do not modify recipes or skip normal dependency/source checks.
-          cp /etc/makepkg.conf "$work/makepkg.conf"
+          # Explicit ownership/readability: the prior root cp under umask 077 made
+          # a root-only config, and makepkg reports unreadable files as "not found".
+          install -o qabuilder -g qabuilder -m 0600 /etc/makepkg.conf "$work/makepkg.conf"
           printf '\nCOMPRESSZST=(zstd -c -T1 -10 -)\n' >> "$work/makepkg.conf"
+          stat -c 'MAKEPKG_CONFIG owner=%U group=%G mode=%a type=%F' "$work/makepkg.conf"
+          test "$(stat -c '%U:%G:%a' "$work/makepkg.conf")" = qabuilder:qabuilder:600
           runuser -u qabuilder -- env HOME=/home/qabuilder LC_ALL=C.UTF-8 bash -seuo pipefail <<'BUILD'
           work=/home/qabuilder/public-qa
           fpr=$(cat "$work/ci-key-fingerprint.txt")
           test "$(id -u)" != 0
+          test -O "$work/makepkg.conf"
+          test -r "$work/makepkg.conf"
+          test ! -L "$work/makepkg.conf"
+          test -r "$work/ci-key-fingerprint.txt"
+          bash -n "$work/makepkg.conf"
+          # Preflight both recipes as the exact unprivileged builder using the exact config.
+          for variant in old new; do
+            cd "$work/$variant"
+            test -O .
+            test -w .
+            test -x .
+            for file in PKGBUILD .SRCINFO visual-studio-code-bin.install visual-studio-code-bin.sh code_1.151.1_amd64.deb; do
+              test -r "$file"
+            done
+            makepkg --config "$work/makepkg.conf" --printsrcinfo > configured.SRCINFO
+            cmp .SRCINFO configured.SRCINFO
+            printf 'BUILDER_CONFIG_AND_PATH_PREFLIGHT_PASS %s\n' "$variant"
+          done
           for variant in old new; do
             cd "$work/$variant"
             test "$(df -Pk . | awk 'END{print $4}')" -ge 3145728
