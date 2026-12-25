@@ -1,4 +1,4 @@
-name: Stock Arch KDE VM comparison B without Plymouth
+name: Stock Arch KDE VM serial-console VT isolation
 on:
   workflow_dispatch:
   push:
@@ -204,7 +204,10 @@ jobs:
           # assuming the kernel option worked. Unit ExecMain timestamps persist
           # even if a oneshot exited, unlike checking only ActiveState.
           read -ra cmdline </proc/cmdline
-          printf 'COMPARATOR_B_CMDLINE %s\n' "${cmdline[*]}"
+          printf 'VT_ISOLATION_CMDLINE %s\n' "${cmdline[*]}"
+          test "$(cat /sys/class/tty/console/active)" = ttyS0
+          printf '%s\n' "${cmdline[@]}" | grep -Fxq 'console=ttyS0,115200n8'
+          echo STOCK_VT_SERIAL_CONSOLE_PASS
           if ! printf '%s\n' "${cmdline[@]}" | grep -Fxq 'plymouth.enable=0'; then echo STOCK_COMPARISON_CMDLINE_FAIL; exit 1; fi
           if printf '%s\n' "${cmdline[@]}" | grep -Exq 'quiet|splash'; then echo STOCK_COMPARISON_CMDLINE_FAIL; exit 1; fi
           if pgrep -x plymouthd >/dev/null || test -e /run/plymouth/pid; then echo STOCK_COMPARISON_DAEMON_ACTIVE_FAIL; exit 1; fi
@@ -261,6 +264,10 @@ jobs:
           systemctl show sddm.service -p FragmentPath -p DropInPaths -p After -p Conflicts
           systemctl show getty@tty1.service autovt@tty1.service systemd-logind.service -p Id -p ActiveState -p SubState -p MainPID || true
           cat /sys/class/tty/tty0/active || true
+          # Before SDDM, identify any controlling VT1 session by process metadata only.
+          systemctl show sddm.service -p StandardInput -p StandardOutput -p StandardError -p TTYPath
+          printf 'VT1_OWNER_PRE_SDDM pid ppid sid tty comm\n'
+          ps -eo pid=,ppid=,sid=,tty=,comm= | awk '$4 == "tty1" {print}'
           # Signal-only tracing in a guest-specific tracefs instance, if present.
           # Never mount tracefs, change lockdown, use ptrace or record syscall data.
           tr=/sys/kernel/tracing/instances/stock-sddm-signal
@@ -372,6 +379,20 @@ jobs:
           }
           # Poll ordinary SDDM readiness before the user session test.
           # Capture diagnostics even if the helper exits before readiness.
+          # Observe short-lived controlling VT1 sessions without reading arguments,
+          # environments, credentials or changing ownership. Runs only before login.
+          (
+            previous='UNINITIALIZED'
+            for i in $(seq 1 60); do
+              owners="$(ps -eo pid=,ppid=,sid=,tty=,comm= | awk '$4 == "tty1" {print}')"
+              if [[ "$owners" != "$previous" ]]; then
+                printf 'VT1_OWNER_TRANSITION uptime=%s pid ppid sid tty comm\n%s\n' "$(cut -d' ' -f1 /proc/uptime)" "${owners:-NONE}"
+                previous="$owners"
+              fi
+              sleep 0.25
+            done
+          ) &
+          vt_sampler=$!
           previous_early_pids=''
           early_diagnostic_count=0
           for attempt in $(seq 1 50); do
@@ -393,6 +414,11 @@ jobs:
             fi
             sleep 2
           done
+          # Stop observer before any synthetic password is entered.
+          kill "$vt_sampler" 2>/dev/null || true
+          wait "$vt_sampler" 2>/dev/null || true
+          printf 'VT1_OWNER_READINESS_END pid ppid sid tty comm\n'
+          ps -eo pid=,ppid=,sid=,tty=,comm= | awk '$4 == "tty1" {print}'
           # Even a child that starts and exits entirely between polls leaves journal records.
           graphics_journal readiness_complete_or_failed
           # Stop the signal trace BEFORE the host may enter the synthetic
@@ -570,7 +596,7 @@ jobs:
           mcopy -i "$work/esp-fat.img" "$work/kernel" ::/vmlinuz-linux
           mcopy -i "$work/esp-fat.img" "$work/initramfs" ::/initramfs-linux.img
           printf '%s\n' 'default stock.conf' 'timeout 1' >"$work/loader.conf"
-          printf '%s\n' 'title Stock Arch KDE QA (B without Plymouth)' 'linux /vmlinuz-linux' 'initrd /initramfs-linux.img' 'options root=LABEL=STOCKQA rw console=tty0 plymouth.enable=0' >"$work/stock.conf"
+          printf '%s\n' 'title Stock Arch KDE QA (serial-console VT isolation)' 'linux /vmlinuz-linux' 'initrd /initramfs-linux.img' 'options root=LABEL=STOCKQA rw console=ttyS0,115200n8 plymouth.enable=0' >"$work/stock.conf"
           mcopy -i "$work/esp-fat.img" "$work/loader.conf" ::/loader/loader.conf
           mcopy -i "$work/esp-fat.img" "$work/stock.conf" ::/loader/entries/stock.conf
           fsck.fat -n "$work/esp-fat.img"
@@ -749,6 +775,7 @@ jobs:
           PY
           # Ordinary protected login is only attempted after two visible QMP
           # samples, successful greeter marker and existing password-field check.
+          grep -F STOCK_VT_SERIAL_CONSOLE_PASS "$work/serial.log"
           grep -F STOCK_COMPARISON_PLYMOUTH_INACTIVE_BEFORE_SDDM "$work/serial.log"
           grep -F STOCK_COMPARISON_PLYMOUTH_INACTIVE_DURING_SDDM "$work/serial.log"
           grep -F STOCK_WAYLAND_GREETER_SESSION_READY "$work/serial.log"
@@ -880,9 +907,3 @@ jobs:
           path: ${{ runner.temp }}/stock-kde-uefi-captures/
           if-no-files-found: warn
           retention-days: 1
-
-
-
-
-
-
