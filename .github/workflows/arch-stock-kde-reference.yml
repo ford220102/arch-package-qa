@@ -79,6 +79,15 @@ jobs:
           # Export only the verified *tool* environment, never the final installed guest.
           mkdir "$bootstrap"
           docker export "$build" | sudo tar --numeric-owner --same-owner --same-permissions -xpf - -C "$bootstrap"
+          # Docker export may omit the root inode: mkdir inherited private umask 077.
+          # Only this disposable tool root needs normal directory traversal inside chroot.
+          test -d "$bootstrap" && test ! -L "$bootstrap"
+          sudo stat -c 'STOCK_TOOL_ROOT_BEFORE %u:%g:%a' "$bootstrap"
+          sudo chown 0:0 "$bootstrap"
+          sudo chmod 0755 "$bootstrap"
+          test "$(sudo stat -c '%u:%g:%a' "$bootstrap")" = 0:0:755
+          test "$(stat -c '%a' "$work")" = 700
+          echo STOCK_TOOL_ROOT_STANDARD_MODE_PASS
           docker rm "$build"
           # Native installer writes directly to a new ext4 regular-file-backed guest disk.
           truncate -s 8G "$work/base.img"
@@ -277,6 +286,8 @@ jobs:
           cp -L /etc/resolv.conf "$bootstrap/etc/resolv.conf"
           chroot "$bootstrap" /bin/bash -seuo pipefail <<'PACSTRAP'
           export LC_ALL=C.UTF-8
+          # Public package/cache files only. Outer work and credential staging remain 0700/0600.
+          umask 022
           # The verified Docker tool image may intentionally omit installed files.
           # Log its effective extraction policy, then use the exact signed package's
           # normal pacman.conf for the native target (not the Docker configuration).
@@ -333,6 +344,61 @@ jobs:
             echo STOCK_EFFECTIVE_SIGNATURE_POLICY_PASS
           }
           check_signature_policy /etc/pacman.conf
+          # pacman creates an alpm-owned temporary directory under a root-owned
+          # public cache. Verify actual downloader traversal/write without changing
+          # DownloadUser, Landlock, seccomp or any security policy.
+          normalize_public_dir() {
+            local p="$1" meta
+            test -d "$p" && test ! -L "$p" || return 1
+            meta="$(stat -c '%u:%g:%a' "$p")" || return 1
+            printf 'STOCK_PUBLIC_DIR_BEFORE %s %s\n' "$p" "$meta"
+            case "$meta" in
+              0:0:755) ;;
+              0:0:555|0:0:700|0:0:750) chmod 0755 "$p" || return 1 ;;
+              *) printf 'STOCK_PUBLIC_DIR_UNEXPECTED %s %s\n' "$p" "$meta"; return 1 ;;
+            esac
+            test "$(stat -c '%u:%g:%a' "$p")" = 0:0:755
+          }
+          downloader_cache_preflight() {
+            local conf="$1" cache="$2" download_user uid gid path fixture rc=0
+            download_user="$(pacman-conf --config "$conf" DownloadUser)" || return 1
+            test "$download_user" = alpm || { echo STOCK_DOWNLOAD_USER_UNEXPECTED; return 1; }
+            uid="$(id -u "$download_user")" && gid="$(id -g "$download_user")" || return 1
+            test "$uid" -ne 0 || return 1
+            # Verify each ancestor in the chroot, not the private host scratch parent.
+            path="$cache"
+            while :; do
+              if ! setpriv --reuid "$uid" --regid "$gid" --init-groups -- /usr/bin/test -x "$path"; then
+                printf 'STOCK_DOWNLOAD_TRAVERSE_FAIL %s\n' "$path"; return 1
+              fi
+              [[ "$path" == / ]] && break
+              path="$(dirname "$path")"
+            done
+            # ALPM's privileged parent owns the cache; only its temp child is writable.
+            if setpriv --reuid "$uid" --regid "$gid" --init-groups -- /usr/bin/test -w "$cache"; then
+              echo STOCK_DOWNLOAD_CACHE_OVERPERMISSIVE; return 1
+            fi
+            fixture="$(mktemp -d "$cache/.qa-download-XXXXXXXX")" || return 1
+            if ! chown "$uid:$gid" "$fixture" || ! chmod 0700 "$fixture"; then rc=1
+            elif ! setpriv --reuid "$uid" --regid "$gid" --init-groups -- /usr/bin/bash -c 'umask 077; printf "fixture\n" >"$1/probe.part" && test -s "$1/probe.part"' qa "$fixture"; then rc=1
+            fi
+            rm -f -- "$fixture/probe.part" || rc=1
+            rmdir "$fixture" || rc=1
+            if (( rc != 0 )); then printf 'STOCK_DOWNLOAD_FIXTURE_FAIL %s\n' "$cache"; return 1; fi
+            printf 'STOCK_DOWNLOAD_FIXTURE_PASS %s uid=%s gid=%s\n' "$cache" "$uid" "$gid"
+          }
+          # Standard permissions on a bounded list of public package directories only.
+          for public_dir in / /var /var/cache /var/cache/pacman /var/cache/pacman/pkg /var/lib /var/lib/pacman /var/lib/pacman/sync /target; do
+            normalize_public_dir "$public_dir"
+          done
+          # pacstrap -c uses the tool package cache, but its sync database lives in
+          # target. Precreate only the standard empty native directories with 0755.
+          install -d -m 0755 /target/var/lib/pacman/sync /target/var/cache/pacman/pkg
+          for public_dir in /target/var /target/var/lib /target/var/lib/pacman /target/var/lib/pacman/sync /target/var/cache /target/var/cache/pacman /target/var/cache/pacman/pkg; do
+            normalize_public_dir "$public_dir"
+          done
+          downloader_cache_preflight /etc/pacman.conf /var/cache/pacman/pkg
+          downloader_cache_preflight /etc/pacman.conf /var/lib/pacman/sync
           pacman -Sp --print-format '%l' pacman >/tmp/stock-pacman-urls
           pacman -Sw --noconfirm --cachedir /var/cache/pacman/pkg pacman
           mapfile -t archives < <(find /var/cache/pacman/pkg -maxdepth 1 -type f -name 'pacman-[0-9]*-x86_64.pkg.tar.zst' -print)
@@ -357,6 +423,8 @@ jobs:
           test -s "$stock"
           if grep -Eq '^[[:space:]]*(NoExtract|NoUpgrade)[[:space:]]*=' "$stock"; then echo STOCK_PACMAN_CONFIG_NOT_STOCK; exit 1; fi
           check_signature_policy "$stock"
+          downloader_cache_preflight "$stock" /var/cache/pacman/pkg
+          downloader_cache_preflight "$stock" /target/var/lib/pacman/sync
           sha256sum "$stock"
           echo STOCK_PACMAN_CONFIG_SIGNED_ARCHIVE_PASS
           pacstrap -C "$stock" -K -c /target base linux mkinitcpio systemd sddm plasma-desktop plasma-workspace kwin wayland mesa xorg-server xorg-server-xwayland konsole layer-shell-qt
