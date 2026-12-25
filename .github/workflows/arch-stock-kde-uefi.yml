@@ -1,4 +1,4 @@
-name: Stock Arch KDE UEFI greeter diagnostic QA
+name: Stock Arch KDE UEFI authenticated desktop QA
 on:
   workflow_dispatch:
   push:
@@ -7,7 +7,7 @@ on:
       - ".github/workflows/arch-stock-kde-uefi.yml"
 permissions: {}
 concurrency:
-  group: stock-arch-kde-uefi-greeter-diagnostic
+  group: stock-arch-kde-uefi-desktop
   cancel-in-progress: false
 jobs:
   stock-guest:
@@ -61,7 +61,7 @@ jobs:
           }
           trap cleanup EXIT
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-gui ovmf gdisk dosfstools mtools ffmpeg xvfb xauth x11-utils
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-gui ovmf gdisk dosfstools mtools ffmpeg xvfb xauth x11-utils python3-pil
           command -v qemu-system-x86_64
           export CAPTURE_DIR="$RUNNER_TEMP/stock-kde-uefi-captures"
           mkdir -m700 "$CAPTURE_DIR"
@@ -71,6 +71,8 @@ jobs:
           sha256sum /usr/share/OVMF/OVMF_CODE_4M.fd "$work/vars.fd"
           qemu-system-x86_64 --version
           test "$(df -Pk "$work" | awk 'END{print $4}')" -ge 10485760
+          openssl rand -hex 16 >"$work/credential"
+          chmod 0600 "$work/credential"
           cat >"$work/build.sh" <<'GUEST'
           set -euo pipefail
           export LC_ALL=C.UTF-8
@@ -83,7 +85,10 @@ jobs:
           pacman -Qk linux plymouth sddm plasma-desktop plasma-workspace kwin
           # Never auto-login. Normal ephemeral non-administrative account; password not printed.
           useradd -m -s /bin/bash qa-user
-          { printf 'qa-user:'; openssl rand -hex 32; } | chpasswd
+          test -s /tmp/stock-qa-password
+          { printf 'qa-user:'; cat /tmp/stock-qa-password; } | chpasswd
+          rm -- /tmp/stock-qa-password
+          test ! -e /tmp/stock-qa-password
           passwd -l root
           passwd -S qa-user
           test "$(id -u qa-user)" -ne 0
@@ -129,9 +134,16 @@ jobs:
           echo STOCK_UEFI_BOOT_CONFIRMED
           systemctl is-active sddm.service
           echo STOCK_SDDM_ACTIVE
-          echo STOCK_POST_SDDM_90S_BEGIN
-          sleep 90
-          echo STOCK_POST_SDDM_90S_END
+          # Poll ordinary SDDM readiness before the user session test.
+          for attempt in $(seq 1 50); do
+            if systemctl is-active --quiet sddm.service \
+              && ps -u sddm -o comm= | grep -Eq '^sddm-greeter' \
+              && journalctl -b --no-pager -u sddm.service | grep -Fq 'Greeter session started successfully'; then
+              echo STOCK_GREETER_PROCESS_AND_JOURNAL_READY
+              break
+            fi
+            sleep 2
+          done
           echo '--- SDDM process status ---'
           systemctl show sddm.service -p ActiveState -p SubState -p MainPID -p NRestarts
           echo '--- Active virtual terminal and graphics devices ---'
@@ -162,11 +174,38 @@ jobs:
           if systemctl is-active --quiet sddm.service \
             && ps -u sddm -o comm= | grep -Eq '^sddm-greeter' \
             && grep -Fq 'Greeter session started successfully' <<<"$greeter_journal"; then
-            echo STOCK_GREETER_PROCESS_AND_JOURNAL_READY
+            echo STOCK_GREETER_CAPTURE_READY
           else
             echo STOCK_GREETER_READINESS_FAIL
+            echo STOCK_OBSERVATION_END
+            exit 1
           fi
+          # Actual user session must result from ordinary authenticated SDDM interaction.
+          for attempt in $(seq 1 150); do
+            while read -r sid _; do
+              test -n "$sid" || continue
+              test "$(loginctl show-session "$sid" -p Name --value)" = qa-user || continue
+              test "$(loginctl show-session "$sid" -p Class --value)" = user || continue
+              test "$(loginctl show-session "$sid" -p Type --value)" = wayland || continue
+              test "$(loginctl show-session "$sid" -p State --value)" = active || continue
+              test "$(loginctl show-session "$sid" -p Active --value)" = yes || continue
+              pgrep -u qa-user -x plasmashell >/dev/null || continue
+              pgrep -u qa-user -x kwin_wayland >/dev/null || continue
+              loginctl show-session "$sid" -p Name -p Class -p Type -p State -p Active -p VTNr
+              ps -u qa-user -o pid,comm | grep -E 'plasmashell|kwin_wayland'
+              echo STOCK_AUTHENTICATED_KDE_WAYLAND_READY
+              systemd-analyze time || true
+              free -m || true
+              journalctl -b --no-pager -u sddm.service -n 100
+              echo STOCK_OBSERVATION_END
+              exit 0
+            done < <(loginctl list-sessions --no-legend)
+            sleep 2
+          done
+          echo STOCK_AUTHENTICATED_KDE_WAYLAND_FAIL
+          journalctl -b --no-pager -u sddm.service -n 100
           echo STOCK_OBSERVATION_END
+          exit 1
           OBSERVE
           chmod 0755 /usr/local/libexec/stock-qa-observe
           bash -n /usr/local/libexec/stock-qa-observe
@@ -176,7 +215,7 @@ jobs:
           After=display-manager.service
           Wants=display-manager.service
           [Service]
-          TimeoutStartSec=180
+          TimeoutStartSec=480
           Type=oneshot
           ExecStart=/usr/local/libexec/stock-qa-observe
           StandardOutput=tty
@@ -194,6 +233,7 @@ jobs:
           docker create -i --name "$build" --pull=never --platform linux/amd64 \
             --cpus=3 --memory=6g --pids-limit=1024 --security-opt=no-new-privileges \
             "$ARCH_IMAGE" /bin/bash -seuo pipefail >/dev/null
+          docker cp "$work/credential" "$build:/tmp/stock-qa-password"
           docker start -ai "$build" < "$work/build.sh"
           test "$(docker inspect "$build" --format '{{.State.ExitCode}}')" = 0
           docker cp "$build:/boot/vmlinuz-linux" "$work/kernel"
@@ -251,7 +291,7 @@ jobs:
           test ! -e /tmp/.X99-lock && test ! -S /tmp/.X11-unix/X99
           touch "$XAUTHORITY"
           xauth -f "$XAUTHORITY" add :99 MIT-MAGIC-COOKIE-1 "$(mcookie)"
-          Xvfb :99 -screen 0 1280x720x24 -nolisten tcp -auth "$XAUTHORITY" >"$work/xvfb.log" 2>&1 &
+          Xvfb :99 -screen 0 1600x1000x24 -nolisten tcp -auth "$XAUTHORITY" >"$work/xvfb.log" 2>&1 &
           xpid=$!
           for attempt in $(seq 1 50); do
             if xdpyinfo >/dev/null 2>&1; then break; fi
@@ -259,9 +299,9 @@ jobs:
           done
           xdpyinfo >/dev/null
           qemu-system-x86_64 -display help
-          # Actual capture input is 15 fps. Preserve timestamps; no output rate or frame interpolation.
+          # Actual capture input is 30 fps. Preserve timestamps; no output rate or frame interpolation.
           ffmpeg -hide_banner -nostdin -loglevel warning -y -f x11grab -draw_mouse 0 \
-            -framerate 15 -video_size 1280x720 -i "$DISPLAY" -an \
+            -framerate 30 -video_size 1600x1000 -i "$DISPLAY" -an \
             -fps_mode passthrough -c:v libx264 -preset ultrafast -crf 28 -threads 2 \
             -pix_fmt yuv420p -t 480 "$CAPTURE_DIR/continuous-boot.mp4" >"$work/ffmpeg.log" 2>&1 &
           vpid=$!
@@ -270,7 +310,8 @@ jobs:
           kill -0 "$xpid"
           # Stock OVMF UEFI boot. No production NVRAM or Secure Boot keys.
           qemu-system-x86_64 -machine q35,accel=tcg -cpu max -smp 2 -m 4096 \
-            -nodefaults -display sdl,full-screen=on -device virtio-vga \
+            -nodefaults -display sdl -device virtio-vga \
+            -device qemu-xhci -device usb-tablet -device usb-kbd \
             -device virtio-rng-pci -nic none -monitor none -no-reboot \
             -serial "file:$work/serial.log" -qmp "unix:$work/qmp.sock,server=on,wait=off" \
             -drive "if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd" \
@@ -355,10 +396,12 @@ jobs:
               index += 1
               serial = work / "serial.log"
               # Guest marker follows the full 90-second wait and late journal/process checks.
-              if serial.exists() and b"STOCK_OBSERVATION_END" in serial.read_bytes():
+              if serial.exists() and b"STOCK_GREETER_READINESS_FAIL" in serial.read_bytes():
+                  break
+              if serial.exists() and b"STOCK_GREETER_CAPTURE_READY" in serial.read_bytes():
                   if not observed:
                       observed = time.monotonic()
-                  elif time.monotonic() - observed >= 12:
+                  elif time.monotonic() - observed >= 5:
                       break
               time.sleep(2)
           print("REAL_FRAMEBUFFER_DISTINCT_TRANSITIONS", len(samples))
@@ -387,11 +430,177 @@ jobs:
           fps=float(Fraction(video["avg_frame_rate"]))
           duration=float(video["duration"])
           frames=int(video["nb_read_frames"])
-          assert video["width"]==1280 and video["height"]==720
+          assert video["width"]==1600 and video["height"]==1000
           print("REAL_X11GRAB", frames, "frames", round(duration,3), "seconds", round(fps,3), "average fps")
-          # Do not claim 15 fps if capture did not sustain near requested 15 fps.
-          assert 14.5 <= fps <= 15.5 and duration >= 90 and frames >= 1305
+          # Do not claim 30 fps if capture did not sustain near requested 30 fps.
+          assert 29 <= fps <= 31 and duration >= 25 and frames >= 725
           VIDEO
+          # All recording processes have stopped before entering a synthetic credential.
+          grep -F STOCK_GREETER_CAPTURE_READY "$work/serial.log"
+          # Inspect the real SDL window geometry and compare simultaneous screen/framebuffer.
+          # The comparison requires the complete guest framebuffer to fit within the Xvfb screen.
+          xwininfo -root -tree > "$work/window-tree.txt"
+          WORK="$work" /usr/bin/python3 - <<'FRAMING'
+          import json, os, pathlib, re, subprocess
+          from PIL import Image, ImageChops, ImageStat
+          work=pathlib.Path(os.environ["WORK"])
+          cap=pathlib.Path(os.environ["CAPTURE_DIR"])
+          tree=(work/"window-tree.txt").read_text()
+          qmp=Image.open(work/"frame.ppm").convert("RGB")
+          w,h=qmp.size
+          full=cap/"greeter-window-full.png"
+          subprocess.run(["ffmpeg","-v","error","-y","-f","x11grab","-draw_mouse","0",
+                          "-video_size","1600x1000","-i",os.environ["DISPLAY"],"-frames:v","1",str(full)],check=True)
+          screen=Image.open(full).convert("RGB")
+          assert screen.size==(1600,1000)
+          # QEMU SDL window should be fully within the dedicated Xvfb bounds.
+          windows=[]
+          for line in tree.splitlines():
+              if "qemu" not in line.lower():
+                  continue
+              m=re.search(r"(\d+)x(\d+)[+-]\d+[+-]\d+\s+([+-]\d+)([+-]\d+)",line)
+              if m:
+                  ww,hh,x,y=map(int,m.groups())
+                  if ww>=w and hh>=h and x>=0 and y>=0 and x+ww<=1600 and y+hh<=1000:
+                      windows.append((ww,hh,x,y))
+          if not windows:
+              raise RuntimeError("no verified fully visible QEMU window")
+          # Compare full native framebuffer against candidate visible X11 window crops;
+          # this is a framing check, not an authenticated greeter identification.
+          ref=qmp.resize((64,36))
+          best=None
+          for ww,hh,x,y in windows:
+              for dx in set((0,max(0,(ww-w)//2),max(0,ww-w))):
+                  for dy in set((0,max(0,(hh-h)//2),max(0,hh-h))):
+                      other=screen.crop((x+dx,y+dy,x+dx+w,y+dy+h)).resize((64,36))
+                      score=sum(ImageStat.Stat(ImageChops.difference(ref,other)).mean)/3
+                      candidate=(round(score,3),ww,hh,x,y,dx,dy)
+                      if best is None or candidate<best:
+                          best=candidate
+          print("FULL_FRAMEBUFFER_VS_WINDOW_MEAN_RGB_DIFF",best[0])
+          (cap/"framing.json").write_text(json.dumps({"framebuffer_size":[w,h],"xvfb_size":[1600,1000],
+                     "mean_rgb_difference":best[0],"window_geometry":best[1:5]},indent=2))
+          assert best[0]<20,"framebuffer/window mismatch or crop"
+          FRAMING
+          # No video, screenshot, or QMP recording during credential entry.
+          WORK="$work" /usr/bin/python3 - <<'LOGIN'
+          import json, os, pathlib, re, socket, time
+          from PIL import Image
+          work=pathlib.Path(os.environ["WORK"])
+          secret_path=work/"credential"
+          password=secret_path.read_text().strip()
+          secret_path.unlink()
+          if not re.fullmatch(r"[a-f0-9]{32}",password):
+              raise RuntimeError("invalid ephemeral credential format")
+          sock=socket.socket(socket.AF_UNIX)
+          sock.settimeout(10)
+          sock.connect(str(work/"qmp.sock"))
+          stream=sock.makefile("rwb")
+          def read():
+              raw=stream.readline()
+              if not raw: raise RuntimeError("QMP disconnected")
+              return json.loads(raw)
+          def call(command,args=None):
+              req={"execute":command}
+              if args is not None: req["arguments"]=args
+              stream.write(json.dumps(req).encode()+b"\n"); stream.flush()
+              while True:
+                  reply=read()
+                  # Do not log request/response payload during secret entry.
+                  if "error" in reply: raise RuntimeError("QMP input command failed")
+                  if "return" in reply: return reply["return"]
+          assert "QMP" in read()
+          call("qmp_capabilities")
+          def click(x,y):
+              move=[{"type":"abs","data":{"axis":"x","value":round(x*32767)}},
+                    {"type":"abs","data":{"axis":"y","value":round(y*32767)}}]
+              call("input-send-event",{"events":move})
+              call("input-send-event",{"events":[{"type":"btn","data":{"button":"left","down":True}}]})
+              call("input-send-event",{"events":[{"type":"btn","data":{"button":"left","down":False}}]})
+          def private_frame():
+              path=work/"private-auth.ppm"
+              path.unlink(missing_ok=True)
+              call("screendump",{"filename":str(path)})
+              im=Image.open(path).convert("RGB")
+              path.unlink()
+              return im
+          # Prior stock Breeze greeter used one synthetic account and centered password box.
+          # Wake the greeter before verifying that the expected light input is visible.
+          click(0.48,0.605)
+          time.sleep(2)
+          frame=private_frame()
+          w,h=frame.size
+          field=frame.crop((int(w*.40),int(h*.59),int(w*.57),int(h*.62)))
+          px=list(field.getdata())
+          brightness=sum(min(rgb)>215 for rgb in px)/max(1,len(px))
+          if brightness < .55:
+              raise RuntimeError("expected stock password field not visually located; no credential entered")
+          click(.48,.605)
+          # Normal keyboard input to the existing protected SDDM password control.
+          for char in password:
+              call("send-key",{"keys":[{"type":"qcode","data":char}],"hold-time":50})
+              time.sleep(.09)
+          password=None
+          call("send-key",{"keys":[{"type":"qcode","data":"ret"}],"hold-time":100})
+          stream.close(); sock.close()
+          # No screenshots are taken or published until actual ordinary-user Wayland session is verified.
+          deadline=time.monotonic()+180
+          while time.monotonic()<deadline:
+              log=(work/"serial.log").read_bytes()
+              if b"STOCK_AUTHENTICATED_KDE_WAYLAND_READY" in log:
+                  print("AUTHENTICATED_WAYLAND_SESSION_MARKER_CONFIRMED")
+                  break
+              if b"STOCK_AUTHENTICATED_KDE_WAYLAND_FAIL" in log:
+                  raise RuntimeError("ordinary user desktop readiness failed")
+              time.sleep(2)
+          else:
+              raise RuntimeError("ordinary user desktop readiness timeout")
+          LOGIN
+          # Credentials were never recorded. Separate actual post-login desktop recording.
+          # Capture the actual guest framebuffer after the verified login, not a reconstruction.
+          WORK="$work" /usr/bin/python3 - <<'DESKTOP'
+          import json, os, pathlib, socket, subprocess, time
+          work=pathlib.Path(os.environ["WORK"])
+          cap=pathlib.Path(os.environ["CAPTURE_DIR"])
+          time.sleep(8)
+          sock=socket.socket(socket.AF_UNIX)
+          sock.settimeout(10)
+          sock.connect(str(work/"qmp.sock"))
+          f=sock.makefile("rwb")
+          assert "QMP" in json.loads(f.readline())
+          def call(command,args=None):
+              req={"execute":command}
+              if args is not None: req["arguments"]=args
+              f.write(json.dumps(req).encode()+b"\n"); f.flush()
+              while True:
+                  reply=json.loads(f.readline())
+                  if "error" in reply: raise RuntimeError("desktop QMP capture failed")
+                  if "return" in reply: return reply["return"]
+          call("qmp_capabilities")
+          path=work/"desktop.ppm"
+          call("screendump",{"filename":str(path)})
+          f.close(); sock.close()
+          subprocess.run(["ffmpeg","-v","error","-y","-i",str(path),"-frames:v","1",str(cap/"desktop-framebuffer.png")],check=True)
+          subprocess.run(["ffmpeg","-v","error","-y","-f","x11grab","-draw_mouse","0",
+                          "-video_size","1600x1000","-i",os.environ["DISPLAY"],"-frames:v","1",
+                          str(cap/"desktop-window-full.png")],check=True)
+          DESKTOP
+          ffmpeg -hide_banner -nostdin -loglevel warning -y -f x11grab -draw_mouse 0 \
+            -framerate 30 -video_size 1600x1000 -i "$DISPLAY" -an \
+            -fps_mode passthrough -c:v libx264 -preset ultrafast -crf 28 -threads 2 \
+            -pix_fmt yuv420p -t 15 "$CAPTURE_DIR/continuous-desktop.mp4"
+          ffprobe -v error -select_streams v:0 -count_frames \
+            -show_entries stream=codec_name,width,height,avg_frame_rate,nb_read_frames,duration \
+            -of json "$CAPTURE_DIR/continuous-desktop.mp4" | tee "$CAPTURE_DIR/desktop-ffprobe.json"
+          python3 - <<'DESKTOPVIDEO'
+          import json, os, pathlib
+          from fractions import Fraction
+          d=json.loads((pathlib.Path(os.environ["CAPTURE_DIR"])/"desktop-ffprobe.json").read_text())["streams"][0]
+          fps=float(Fraction(d["avg_frame_rate"])); duration=float(d["duration"]); frames=int(d["nb_read_frames"])
+          print("REAL_DESKTOP_X11GRAB",frames,"frames",round(duration,3),"seconds",round(fps,3),"fps")
+          assert d["width"]==1600 and d["height"]==1000
+          assert 29<=fps<=31 and duration>=14 and frames>=406
+          DESKTOPVIDEO
           # These are separately labeled sampled playback, not realtime video; actual capture time is recorded.
           ffmpeg -v error -y -framerate 1/2 -i "$CAPTURE_DIR/frame-%04d.png" -r 15 -c:v libx264 -pix_fmt yuv420p "$CAPTURE_DIR/sampled-boot.mp4"
           ffmpeg -v error -y -framerate 1/2 -i "$CAPTURE_DIR/frame-%04d.png" -vf scale=480:-1 "$CAPTURE_DIR/sampled-boot.gif"
@@ -403,25 +612,24 @@ jobs:
           # Only stock synthetic guest imagery and timing metadata are retained.
           assert all(x.stat().st_size < 8*1024*1024 for x in frames)
           print("REAL_STOCK_FRAME_COUNT", len(frames))
-          (p/"README.txt").write_text("Stock synthetic Arch guest only. Frames captured from real QEMU framebuffer; normalized size 960x540. continuous-boot.mp4 is real 1280x720 Xvfb/x11grab capture at requested 15 fps, preserved timestamps, not upsampled; actual ffprobe metadata included. MP4/GIF show sampled framebuffer images approximately 2 seconds apart; precise capture timing is in JSONL. Not high-frame-rate real-time capture. Actual timing in capture-timing.jsonl. UEFI boot requires guest serial confirmation; SDDM process/greeter readiness after 90 seconds does not mean KDE login. Sampled non-dark RGB fraction is diagnostic only. No credentials entered. Secure Boot, actual KDE login, NVIDIA, Aurora and physical boot are NOT TESTED.\n")
+          (p/"README.txt").write_text("Stock synthetic Arch guest only. Frames captured from real QEMU framebuffer; normalized size 960x540. continuous-boot.mp4 is real 1600x1000 Xvfb/x11grab capture at requested 30 fps, preserved timestamps, not upsampled; actual ffprobe metadata included. MP4/GIF show sampled framebuffer images approximately 2 seconds apart; precise capture timing is in JSONL. Not high-frame-rate real-time capture. Actual timing in capture-timing.jsonl. UEFI boot requires guest serial confirmation; SDDM process/greeter readiness does not mean KDE login. Sampled non-dark RGB fraction is diagnostic only. Normal ephemeral SDDM login is intentionally omitted from recordings. Authenticated KDE session requires actual guest marker. Secure Boot, NVIDIA, Aurora and physical boot are NOT TESTED.\n")
           INFO
           cat "$work/serial.log"
           cat "$work/qemu.log"
           grep -F STOCK_UEFI_BOOT_CONFIRMED "$work/serial.log"
           grep -F STOCK_SDDM_ACTIVE "$work/serial.log"
-          grep -F STOCK_POST_SDDM_90S_BEGIN "$work/serial.log"
-          grep -F STOCK_POST_SDDM_90S_END "$work/serial.log"
+          grep -F STOCK_AUTHENTICATED_KDE_WAYLAND_READY "$work/serial.log"
           grep -F STOCK_OBSERVATION_END "$work/serial.log"
           grep -F STOCK_GREETER_PROCESS_AND_JOURNAL_READY "$work/serial.log"
           test "$video_status" -eq 0
-          echo "Greeter process and late SDDM readiness journal confirmed; graphical visual correctness and Plymouth visibility require screenshot review. No credentials entered."
-          echo "UEFI boot guest marker PASS. NOT TESTED: Secure Boot, actual KDE login, NVIDIA, physical hardware, Aurora."
+          echo "Ordinary unprivileged user authenticated; KDE Wayland session and processes verified. Actual visual correctness requires screenshot review. Authentication interval intentionally not recorded."
+          echo "UEFI boot guest marker PASS. NOT TESTED: Secure Boot, NVIDIA, physical hardware, Aurora."
 
       - name: Upload stock guest screenshots only
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: stock-arch-kde-uefi-greeter-diagnostic
+          name: stock-arch-kde-uefi-desktop
           path: ${{ runner.temp }}/stock-kde-uefi-captures/
           if-no-files-found: warn
           retention-days: 1
