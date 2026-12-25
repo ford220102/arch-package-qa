@@ -1,4 +1,4 @@
-name: Stock Arch KDE Wayland early-helper journal diagnostic
+name: Stock Arch KDE VM rootfs and VT signal qualification
 on:
   workflow_dispatch:
   push:
@@ -60,7 +60,7 @@ jobs:
           command -v qemu-system-x86_64
           export CAPTURE_DIR="$RUNNER_TEMP/stock-kde-uefi-captures"
           mkdir -m700 "$CAPTURE_DIR"
-          printf "%s\n" "Diagnostic stock guest only: SDDM Wayland greeter with KWin, QEMU headless virtio-vga native QMP PNGs, sampled approximately every four seconds, no video/FPS claims. No credential entry is recorded; visual greeter status requires actual nonblack pixels and password field. No private Aurora assets or real host state." >"$CAPTURE_DIR/README.txt"
+          printf "%s\n" "Diagnostic stock guest only: rootfs inode/preflight and guest signal metadata; SDDM Wayland greeter with KWin, QEMU headless virtio-vga native QMP PNGs. Diagnostic preflight adds ordering and may perturb timing, sampled approximately every four seconds, no video/FPS claims. No credential entry is recorded; visual greeter status requires actual nonblack pixels and password field. No private Aurora assets or real host state." >"$CAPTURE_DIR/README.txt"
           test -s /usr/share/OVMF/OVMF_CODE_4M.fd
           test -s /usr/share/OVMF/OVMF_VARS_4M.fd
           cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/vars.fd"
@@ -132,6 +132,119 @@ jobs:
           test -s /tmp/plymouth-initramfs-files.txt
           grep -F spinner /tmp/plymouth-initramfs-files.txt
           cat /tmp/plymouth-initramfs-files.txt
+          # Fixed stock paths and numeric inode metadata only; no private data.
+          install -d /usr/local/share/stock-qa /usr/local/libexec
+          : > /usr/local/share/stock-qa/prepack-stat.tsv
+          for p in / /tmp /var/lib/sddm /usr/bin/sddm-greeter-qt6 /usr/lib/sddm/sddm-helper-start-wayland /usr/lib/qt6/plugins/platforms/libqwayland.so /usr/lib/qt6/plugins/platforms/libqxcb.so /usr/lib/qt6/plugins/wayland-shell-integration/liblayer-shell.so; do
+            if ! test -e "$p" && [[ "$p" == /var/lib/sddm ]]; then
+              echo STOCK_PREPACK_STATE_DIR_MISSING
+              continue
+            fi
+            test -e "$p"
+            printf '%s\t%s\t%s\t%s\n' "$p" "$(stat -Lc %u "$p")" "$(stat -Lc %g "$p")" "$(stat -Lc %a "$p")" >> /usr/local/share/stock-qa/prepack-stat.tsv
+          done
+          cat /usr/local/share/stock-qa/prepack-stat.tsv
+
+          # Isolated guest preflight, before SDDM's unchanged daemon. Only a
+          # verified mismatch in its package state dirs invokes stock tmpfiles.
+          cat >/usr/local/libexec/stock-qa-preflight <<'PREFLIGHT'
+          #!/bin/bash
+          set -euo pipefail
+          export LC_ALL=C SYSTEMD_COLORS=0
+          trap 'rc=$?; if (( rc != 0 )); then echo "STOCK_PREFLIGHT_FAIL=$rc"; fi' EXIT
+          test -d /sys/firmware/efi
+          test "$(findmnt -n -o LABEL /)" = STOCKQA
+          IFS=: read -r account _ uid gid _ home shell < <(getent passwd sddm)
+          test "$account" = sddm
+          test "$home" = /var/lib/sddm
+          test "$uid" -ne 0
+          test "$gid" -ne 0
+          printf 'SDDM_ACCOUNT uid=%s gid=%s home=%s\n' "$uid" "$gid" "$home"
+          pkg_state_ok() {
+            test -d /var/lib/sddm && ! test -L /var/lib/sddm &&
+            test "$(stat -Lc '%u:%g:%a' /var/lib/sddm)" = "$uid:$gid:750" &&
+            test -d /run/sddm && ! test -L /run/sddm &&
+            test "$(stat -Lc '%u:%g:%a' /run/sddm)" = '0:0:711'
+          }
+          stat -Lc 'BEFORE %n mode=%a uid=%u gid=%g' /var/lib/sddm /run/sddm /tmp || true
+          pacman -Qo /usr/lib/tmpfiles.d/sddm.conf
+          if ! pkg_state_ok; then
+            echo STOCK_PACKAGE_STATE_MISMATCH
+            grep -Eq '^d[[:space:]]+/var/lib/sddm[[:space:]]+0750[[:space:]]+sddm[[:space:]]+sddm([[:space:]]|$)' /usr/lib/tmpfiles.d/sddm.conf
+            grep -Eq '^d[[:space:]]+/run/sddm[[:space:]]+0711[[:space:]]+root[[:space:]]+root([[:space:]]|$)' /usr/lib/tmpfiles.d/sddm.conf
+            systemd-tmpfiles --create /usr/lib/tmpfiles.d/sddm.conf
+            pkg_state_ok
+            echo STOCK_PACKAGE_STATE_REPAIRED_BY_TMPFILES
+          else
+            echo STOCK_PACKAGE_STATE_ALREADY_VALID
+          fi
+          stat -Lc 'AFTER %n mode=%a uid=%u gid=%g' /var/lib/sddm /run/sddm /tmp
+          if ! test -d /tmp || test -L /tmp || [[ "$(stat -Lc '%u:%g:%a' /tmp)" != '0:0:1777' ]]; then
+            echo STOCK_TMP_DIRECTORY_MODE_INVALID; exit 1
+          fi
+          # Check ordinary greeter UID/GID access without opening a PAM session.
+          setpriv --reuid "$uid" --regid "$gid" --init-groups -- /usr/bin/test -w /var/lib/sddm
+          setpriv --reuid "$uid" --regid "$gid" --init-groups -- /usr/bin/test -x /var/lib/sddm
+          setpriv --reuid "$uid" --regid "$gid" --init-groups -- /usr/bin/test -r /usr/share/sddm/themes/breeze/Main.qml
+          setpriv --reuid "$uid" --regid "$gid" --init-groups -- /usr/bin/test -x /usr/bin/sddm-greeter-qt6
+          pacman -Qk sddm kwin plasma-desktop plasma-workspace qt6-base qt6-declarative layer-shell-qt
+          for exe in /usr/lib/sddm/sddm-helper /usr/lib/sddm/sddm-helper-start-wayland /usr/bin/sddm-greeter-qt6 /usr/bin/kwin_wayland /usr/lib/qt6/plugins/platforms/libqwayland.so /usr/lib/qt6/plugins/platforms/libqxcb.so /usr/lib/qt6/plugins/wayland-shell-integration/liblayer-shell.so; do
+            test -f "$exe" && test -r "$exe"
+            pacman -Qo "$exe"
+            deps="$(ldd "$exe")"
+            printf '%s\n' "$deps"
+            if grep -Fq 'not found' <<<"$deps"; then echo "STOCK_DEPENDENCY_MISSING $exe"; exit 1; fi
+          done
+          echo STOCK_ROOTFS_PREFLIGHT_PASS
+          # Observe stock unit/dependency and VT state; no getty/logind override.
+          systemctl show sddm.service -p FragmentPath -p DropInPaths -p After -p Conflicts
+          systemctl show getty@tty1.service autovt@tty1.service systemd-logind.service -p Id -p ActiveState -p SubState -p MainPID || true
+          cat /sys/class/tty/tty0/active || true
+          # Signal-only tracing in a guest-specific tracefs instance, if present.
+          # Never mount tracefs, change lockdown, use ptrace or record syscall data.
+          tr=/sys/kernel/tracing/instances/stock-sddm-signal
+          if test -d /sys/kernel/tracing/instances && ! test -e "$tr" && mkdir "$tr"; then
+            if test -w "$tr/tracing_on" && test -w "$tr/events/signal/signal_generate/filter" && test -w "$tr/events/signal/signal_deliver/filter" &&
+              printf '0\n' >"$tr/tracing_on" &&
+              printf '256\n' >"$tr/buffer_size_kb" &&
+              printf 'sig == 1 || sig == 2 || sig == 3 || sig == 6 || sig == 9 || sig == 15 || (sig == 17 && comm ~ "sddm*")\n' >"$tr/events/signal/signal_generate/filter" &&
+              printf 'sig == 1 || sig == 2 || sig == 3 || sig == 6 || sig == 9 || sig == 15\n' >"$tr/events/signal/signal_deliver/filter" &&
+              printf '1\n' >"$tr/events/signal/signal_generate/enable" &&
+              printf '1\n' >"$tr/events/signal/signal_deliver/enable" &&
+              printf '1\n' >"$tr/tracing_on"; then
+              : > /run/stock-qa-signal-active
+              echo STOCK_SIGNAL_TRACE_ACTIVE
+            else
+              if test -w "$tr/tracing_on"; then printf '0\n' >"$tr/tracing_on" || true; fi
+              echo STOCK_SIGNAL_TRACE_NOT_TESTED_SETUP_FAILED
+            fi
+          else
+            echo STOCK_SIGNAL_TRACE_NOT_TESTED_TRACEFS_UNAVAILABLE
+          fi
+          echo STOCK_PREFLIGHT_COMPLETE
+          PREFLIGHT
+          chmod 0755 /usr/local/libexec/stock-qa-preflight
+          bash -n /usr/local/libexec/stock-qa-preflight
+          cat >/etc/systemd/system/stock-guest-preflight.service <<'PREFLIGHT_UNIT'
+          [Unit]
+          Description=Disposable stock SDDM rootfs qualification and signal trace
+          After=systemd-tmpfiles-setup.service sys-kernel-tracing.mount
+          Before=sddm.service
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          TimeoutStartSec=90
+          ExecStart=/usr/local/libexec/stock-qa-preflight
+          StandardOutput=tty
+          StandardError=tty
+          TTYPath=/dev/ttyS0
+          PREFLIGHT_UNIT
+          install -d /etc/systemd/system/sddm.service.d
+          cat >/etc/systemd/system/sddm.service.d/90-stock-qa-preflight.conf <<'PREFLIGHT_DROPIN'
+          [Unit]
+          Requires=stock-guest-preflight.service
+          After=stock-guest-preflight.service
+          PREFLIGHT_DROPIN
           # Report only generic stock guest graphics status through an isolated serial device.
           # Observe both initial and later graphics state; host separately checks actual pixels.
           install -d /usr/local/libexec
@@ -221,6 +334,35 @@ jobs:
           done
           # Even a child that starts and exits entirely between polls leaves journal records.
           graphics_journal readiness_complete_or_failed
+          # Stop the signal trace BEFORE the host may enter the synthetic
+          # password. Print only bounded signal metadata and buffer overrun stats.
+          tr=/sys/kernel/tracing/instances/stock-sddm-signal
+          if test -f /run/stock-qa-signal-active; then
+            if ! test -w "$tr/tracing_on" || ! printf '0\n' >"$tr/tracing_on" || [[ "$(cat "$tr/tracing_on")" != 0 ]]; then
+              echo STOCK_SIGNAL_TRACE_STOP_FAIL; exit 1
+            fi
+            echo '--- STOCK_SIGNAL_TRACE_STOPPED_BEFORE_INPUT ---'
+            head -10 "$tr/trace" | sed -E 's/sa_handler=[[:xdigit:]]+/sa_handler=[redacted]/g' || true
+            grep -Ei 'sddm|kwin|agetty|getty|tty1' "$tr/trace" | sed -E 's/sa_handler=[[:xdigit:]]+/sa_handler=[redacted]/g' | tail -160 || true
+            for stats in "$tr"/per_cpu/cpu*/stats; do
+              if test -r "$stats"; then printf '%s\n' "$stats"; grep -E 'entries|overrun|dropped' "$stats" || true; fi
+            done
+          else
+            echo STOCK_SIGNAL_TRACE_NOT_TESTED
+          fi
+          # Capture stock getty/logind and runtime-dir state while still before auth.
+          systemctl show getty@tty1.service autovt@tty1.service systemd-logind.service -p Id -p ActiveState -p SubState -p MainPID || true
+          journalctl -b --no-pager -o short-precise -u getty@tty1.service -u autovt@tty1.service -u systemd-logind.service -n 100 || true
+          uid="$(id -u sddm)"
+          loginctl show-user sddm -p State -p RuntimePath -p Sessions || true
+          stat -Lc 'SDDM_RUNTIME %n uid=%u gid=%g mode=%a' "/run/user/$uid" || true
+          if test -d /var/lib/sddm/.local/share; then
+            while IFS= read -r -d '' log; do
+              printf '%s\n' "--- stock SDDM fallback log $log ---"
+              tail -80 "$log" || true
+            done < <(find /var/lib/sddm/.local/share -maxdepth 2 -type f -name sddm.log -print0)
+          fi
+          if test -f /var/log/sddm.log && ! test -L /var/log/sddm.log; then tail -80 /var/log/sddm.log || true; fi
           echo '--- SDDM process status ---'
           systemctl show sddm.service -p ActiveState -p SubState -p MainPID -p NRestarts
           echo '--- Active virtual terminal and graphics devices ---'
@@ -386,6 +528,19 @@ jobs:
               rm -f /tmp/probe.img
               mke2fs -t ext4 -F -L STOCKQA -d - /tmp/stock.img 6G >&2
               e2fsck -fn /tmp/stock.img >&2
+              debugfs -R "cat /usr/local/share/stock-qa/prepack-stat.tsv" /tmp/stock.img 2>/dev/null > /tmp/stock-prepack.tsv
+              test -s /tmp/stock-prepack.tsv
+              while IFS="$(printf "\t")" read -r path expected_uid expected_gid expected_mode; do
+                test -n "$path"
+                inode="$(debugfs -R "stat $path" /tmp/stock.img 2>/dev/null)"
+                printf "POSTPACK %s\n%s\n" "$path" "$inode" >&2
+                mode="$(sed -nE "s/^Inode:.*Mode:[[:space:]]*([0-7]+).*/\1/p" <<< "$inode")"
+                id="$(sed -nE "s/^User:[[:space:]]*([0-9]+)[[:space:]]+Group:[[:space:]]*([0-9]+).*/\1 \2/p" <<< "$inode")"
+                [[ "$mode" =~ ^[0-7]+$ && "$expected_mode" =~ ^[0-7]+$ ]]
+                test "$id" = "$expected_uid $expected_gid"
+                test "$((8#$mode))" -eq "$((8#$expected_mode))"
+              done < /tmp/stock-prepack.tsv
+              echo STOCK_POSTPACK_INODE_METADATA_PASS >&2
               gzip -1c /tmp/stock.img
             ' | gzip -dc | dd of="$work/stock.img" bs=1M conv=sparse status=none
           test "$(stat -c %s "$work/stock.img")" = 6442450944
@@ -487,7 +642,7 @@ jobs:
               index += 1
               serial = work / "serial.log"
               # Process/journal marker alone is not a visible-greeter gate.
-              if serial.exists() and b"STOCK_GREETER_READINESS_FAIL" in serial.read_bytes():
+              if serial.exists() and any(marker in serial.read_bytes() for marker in (b"STOCK_GREETER_READINESS_FAIL",b"STOCK_PREFLIGHT_FAIL=",b"STOCK_SIGNAL_TRACE_STOP_FAIL")):
                   break
               if serial.exists() and b"STOCK_GREETER_CAPTURE_READY" in serial.read_bytes():
                   if observed is None:
@@ -642,6 +797,7 @@ jobs:
           path: ${{ runner.temp }}/stock-kde-uefi-captures/
           if-no-files-found: warn
           retention-days: 1
+
 
 
 
