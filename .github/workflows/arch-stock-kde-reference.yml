@@ -88,10 +88,18 @@ jobs:
           #!/bin/bash
           set -euo pipefail
           export LC_ALL=C.UTF-8
+          # arch-chroot overlays /tmp with tmpfs; this root-only directory is on ext4.
+          stage=/root/stock-qa-stage
+          trap 'rm -f -- "$stage/password"' EXIT
+          test "$(stat -c '%u:%g:%a' "$stage")" = 0:0:700
+          test "$(stat -c '%u:%g:%a' "$stage/configure.sh")" = 0:0:700
+          test "$(stat -c '%u:%g:%a' "$stage/password")" = 0:0:600
+          test -r "$stage/password" && test -s "$stage/password"
+          echo STOCK_NATIVE_STAGE_VISIBLE
           pacman-conf SigLevel
           useradd -m -s /bin/bash qa-user
-          { printf 'qa-user:'; cat /tmp/stock-qa-password; } | chpasswd
-          rm -- /tmp/stock-qa-password
+          { printf 'qa-user:'; cat "$stage/password"; } | chpasswd
+          rm -- "$stage/password"
           passwd -l root
           test "$(id -u qa-user)" -ne 0
           if id -nG qa-user | grep -qw wheel; then echo STOCK_QA_USER_ADMIN_FAIL; exit 1; fi
@@ -112,7 +120,7 @@ jobs:
           # No SDDM drop-in, no autologin, no PAM changes.
           test ! -d /etc/systemd/system/sddm.service.d
           if test -f /etc/sddm.conf && grep -Eq '^[[:space:]]*User[[:space:]]*=[[:space:]]*[^[:space:]#]' /etc/sddm.conf; then echo STOCK_AUTOLOGIN_CONFIG_FAIL; exit 1; fi
-          test ! -e /tmp/stock-qa-password
+          test ! -e "$stage/password"
           truncate -s 0 /etc/machine-id
           CONFIGURE
           cat >"$work/observer.sh" <<'OBSERVE'
@@ -220,7 +228,31 @@ jobs:
           test -f "$work/base.img" && test ! -L "$work/base.img"
           # This script runs only in the hosted runner's private mount namespace.
           mount --bind "$bootstrap" "$bootstrap"
-          trap 'umount -R "$bootstrap" || true' EXIT
+          cleanup_native() {
+            rc=$?
+            trap - EXIT
+            set +e
+            # Remove only installer-owned root-only staging files while target is mounted.
+            if mountpoint -q "$bootstrap/target"; then
+              rm -f -- "$bootstrap/target/root/stock-qa-stage/password" "$bootstrap/target/root/stock-qa-stage/configure.sh"
+              if test -d "$bootstrap/target/root/stock-qa-stage"; then rmdir "$bootstrap/target/root/stock-qa-stage" || { test "$rc" -ne 0 || rc=1; }; fi
+            fi
+            # arch-chroot tears down its API mounts first. Retry only our scoped mount tree.
+            for i in 1 2 3; do
+              if ! mountpoint -q "$bootstrap"; then break; fi
+              if umount -R "$bootstrap"; then break; fi
+              sleep 1
+            done
+            if mountpoint -q "$bootstrap"; then
+              echo STOCK_NATIVE_UNMOUNT_FAIL
+              findmnt -R "$bootstrap" -o TARGET,FSTYPE || true
+              test "$rc" -ne 0 || rc=1
+            else
+              echo STOCK_NATIVE_UNMOUNT_PASS
+            fi
+            exit "$rc"
+          }
+          trap cleanup_native EXIT
           mkdir -p "$bootstrap"/{dev,proc,sys,target,tmp}
           mount --rbind /dev "$bootstrap/dev"
           mount --make-rslave "$bootstrap/dev"
@@ -237,10 +269,17 @@ jobs:
           ! grep -Eq 'Never|TrustAll' /tmp/native-sig-policy
           pacstrap -K -c /target base linux mkinitcpio systemd sddm plasma-desktop plasma-workspace kwin wayland mesa xorg-server xorg-server-xwayland konsole layer-shell-qt
           PACSTRAP
-          install -m 0700 "$work/configure.sh" "$bootstrap/target/tmp/configure.sh"
-          install -m 0600 "$work/credential-master" "$bootstrap/target/tmp/stock-qa-password"
-          chroot "$bootstrap" arch-chroot /target /bin/bash /tmp/configure.sh
-          rm "$bootstrap/target/tmp/configure.sh"
+          stage="$bootstrap/target/root/stock-qa-stage"
+          test ! -e "$stage" && test ! -L "$stage"
+          install -d -m 0700 "$stage"
+          install -m 0700 "$work/configure.sh" "$stage/configure.sh"
+          install -m 0600 "$work/credential-master" "$stage/password"
+          chroot "$bootstrap" arch-chroot /target /bin/bash /root/stock-qa-stage/configure.sh
+          test ! -e "$stage/password" && test ! -L "$stage/password"
+          rm -- "$stage/configure.sh"
+          rmdir "$stage"
+          test ! -e "$stage" && test ! -L "$stage"
+          echo STOCK_NATIVE_STAGE_REMOVED
           install -m 0755 "$work/observer.sh" "$bootstrap/target/usr/local/libexec/stock-qa-observe"
           cat >"$bootstrap/target/etc/systemd/system/stock-guest-observe.service" <<'UNIT'
           [Unit]
@@ -269,11 +308,10 @@ jobs:
           chown --reference="$work" "$work"/{packages.txt,target-signature-policy.txt,native-stat.txt,kernel,initramfs,bootx64.efi}
           chmod 0644 "$work"/{packages.txt,target-signature-policy.txt,native-stat.txt,kernel,initramfs,bootx64.efi}
           sync
-          umount -R "$bootstrap"
-          trap - EXIT
+          # EXIT trap verifies cleanup and preserves build status.
           INSTALL_NATIVE
           bash -n "$work/install-native.sh"
-          sudo unshare --mount --propagation private /bin/bash "$work/install-native.sh" "$work"
+          sudo unshare --mount --pid --fork --kill-child=TERM --mount-proc --propagation private /bin/bash "$work/install-native.sh" "$work"
           test -z "$(findmnt -rn -o TARGET | grep -F "$bootstrap" || true)"
           sudo rm -rf -- "$bootstrap"
           e2fsck -fn "$work/base.img"
