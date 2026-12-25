@@ -1,4 +1,4 @@
-name: Stock Arch KDE VM serial-console VT isolation
+name: Stock Arch KDE VM isolated diagnostic serial
 on:
   workflow_dispatch:
   push:
@@ -50,6 +50,7 @@ jobs:
             docker rm "$build" >/dev/null 2>&1 || true
             # Preserve generic guest diagnostics even if recording/observation fails.
             if test -f "$work/serial.log"; then cat "$work/serial.log" || true; fi
+            if test -f "$work/kernel-console.log"; then printf '\n--- guest kernel console (ttyS0, tail) ---\n'; tail -120 "$work/kernel-console.log" || true; fi
             if test -f "$work/qemu.log"; then cat "$work/qemu.log" || true; fi
             # This directory was created by this job, contains only guest data.
             rm -rf -- "$work"
@@ -206,6 +207,9 @@ jobs:
           read -ra cmdline </proc/cmdline
           printf 'VT_ISOLATION_CMDLINE %s\n' "${cmdline[*]}"
           test "$(cat /sys/class/tty/console/active)" = ttyS0
+          test -c /dev/ttyS1
+          test ! -t 0
+          echo STOCK_QA_DIAGNOSTIC_SERIAL_ISOLATED
           printf '%s\n' "${cmdline[@]}" | grep -Fxq 'console=ttyS0,115200n8'
           echo STOCK_VT_SERIAL_CONSOLE_PASS
           if ! printf '%s\n' "${cmdline[@]}" | grep -Fxq 'plymouth.enable=0'; then echo STOCK_COMPARISON_CMDLINE_FAIL; exit 1; fi
@@ -231,7 +235,7 @@ jobs:
             test "$(stat -Lc '%u:%g:%a' /run/sddm)" = '0:0:711'
           }
           stat -Lc 'BEFORE %n mode=%a uid=%u gid=%g' /var/lib/sddm /run/sddm /tmp || true
-          pacman -Qo /usr/lib/tmpfiles.d/sddm.conf
+          timeout 15s pacman --color never -Qo /usr/lib/tmpfiles.d/sddm.conf
           if ! pkg_state_ok; then
             echo STOCK_PACKAGE_STATE_MISMATCH
             grep -Eq '^d[[:space:]]+/var/lib/sddm[[:space:]]+0750[[:space:]]+sddm[[:space:]]+sddm([[:space:]]|$)' /usr/lib/tmpfiles.d/sddm.conf
@@ -251,13 +255,22 @@ jobs:
           setpriv --reuid "$uid" --regid "$gid" --init-groups -- /usr/bin/test -x /var/lib/sddm
           setpriv --reuid "$uid" --regid "$gid" --init-groups -- /usr/bin/test -r /usr/share/sddm/themes/breeze/Main.qml
           setpriv --reuid "$uid" --regid "$gid" --init-groups -- /usr/bin/test -x /usr/bin/sddm-greeter-qt6
-          pacman -Qk sddm kwin plasma-desktop plasma-workspace qt6-base qt6-declarative layer-shell-qt
+          echo STOCK_PACKAGE_FILE_AUDIT_BEGIN
+          if timeout 60s pacman --color never -Qk sddm kwin plasma-desktop plasma-workspace qt6-base qt6-declarative layer-shell-qt; then
+            echo STOCK_PACKAGE_FILE_AUDIT_PASS
+          else
+            rc=$?; echo "STOCK_PACKAGE_FILE_AUDIT_FAIL rc=$rc"; exit "$rc"
+          fi
           for exe in /usr/lib/sddm/sddm-helper /usr/lib/sddm/sddm-helper-start-wayland /usr/bin/sddm-greeter-qt6 /usr/bin/kwin_wayland /usr/lib/qt6/plugins/platforms/libqwayland.so /usr/lib/qt6/plugins/platforms/libqxcb.so /usr/lib/qt6/plugins/wayland-shell-integration/liblayer-shell.so; do
             test -f "$exe" && test -r "$exe"
-            pacman -Qo "$exe"
-            deps="$(ldd "$exe")"
-            printf '%s\n' "$deps"
-            if grep -Fq 'not found' <<<"$deps"; then echo "STOCK_DEPENDENCY_MISSING $exe"; exit 1; fi
+            printf 'STOCK_DEPENDENCY_BEGIN %s\n' "$exe"
+            if ! timeout 15s pacman --color never -Qo "$exe"; then echo "STOCK_DEPENDENCY_OWNER_FAIL $exe"; exit 1; fi
+            if deps="$(timeout 20s ldd "$exe" 2>&1)"; then
+              if grep -Fq 'not found' <<<"$deps"; then printf '%s\n' "$deps"; echo "STOCK_DEPENDENCY_MISSING $exe"; exit 1; fi
+              printf 'STOCK_DEPENDENCY_PASS %s lines=%s\n' "$exe" "$(wc -l <<<"$deps")"
+            else
+              rc=$?; printf '%s\n' "$deps" | head -40; echo "STOCK_DEPENDENCY_CHECK_FAIL $exe rc=$rc"; exit "$rc"
+            fi
           done
           echo STOCK_ROOTFS_PREFLIGHT_PASS
           # Observe stock unit/dependency and VT state; no getty/logind override.
@@ -301,11 +314,12 @@ jobs:
           [Service]
           Type=oneshot
           RemainAfterExit=yes
-          TimeoutStartSec=90
+          TimeoutStartSec=240
           ExecStart=/usr/local/libexec/stock-qa-preflight
-          StandardOutput=tty
-          StandardError=tty
-          TTYPath=/dev/ttyS0
+          StandardInput=null
+          StandardOutput=append:/dev/ttyS1
+          StandardError=inherit
+          Environment=TERM=dumb SYSTEMD_COLORS=0
           PREFLIGHT_UNIT
           install -d /etc/systemd/system/sddm.service.d
           cat >/etc/systemd/system/sddm.service.d/90-stock-qa-preflight.conf <<'PREFLIGHT_DROPIN'
@@ -322,7 +336,12 @@ jobs:
           export LC_ALL=C SYSTEMD_COLORS=0
           test -d /sys/firmware/efi
           echo STOCK_UEFI_BOOT_CONFIRMED
-          systemctl is-active sddm.service
+          if ! systemctl is-active sddm.service; then
+            echo STOCK_SDDM_INACTIVE_AFTER_PREFLIGHT
+            systemctl show stock-guest-preflight.service sddm.service -p Id -p ActiveState -p SubState -p Result -p ExecMainCode -p ExecMainStatus
+            journalctl -b --no-pager -u stock-guest-preflight.service -u sddm.service -n 100
+            echo STOCK_GREETER_READINESS_FAIL; exit 1
+          fi
           echo STOCK_SDDM_ACTIVE
           # SDDM's WaylandHelper logs directly to journald from the unprivileged
           # greeter session scope. -u sddm.service alone misses those messages.
@@ -559,9 +578,10 @@ jobs:
           TimeoutStartSec=480
           Type=oneshot
           ExecStart=/usr/local/libexec/stock-qa-observe
-          StandardOutput=tty
-          StandardError=tty
-          TTYPath=/dev/ttyS0
+          StandardInput=null
+          StandardOutput=append:/dev/ttyS1
+          StandardError=inherit
+          Environment=TERM=dumb SYSTEMD_COLORS=0
           [Install]
           WantedBy=graphical.target
           UNIT
@@ -663,7 +683,7 @@ jobs:
             -nodefaults -display none -device virtio-vga \
             -device qemu-xhci -device usb-tablet -device usb-kbd \
             -device virtio-rng-pci -nic none -monitor none -no-reboot \
-            -serial "file:$work/serial.log" -qmp "unix:$work/qmp.sock,server=on,wait=off" \
+            -serial "file:$work/kernel-console.log" -serial "file:$work/serial.log" -qmp "unix:$work/qmp.sock,server=on,wait=off" \
             -drive "if=pflash,format=raw,unit=0,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd" \
             -drive "if=pflash,format=raw,unit=1,file=$work/vars.fd" \
             -drive "if=none,id=esp,format=raw,file=$work/esp-disk.img,readonly=on" \
@@ -775,6 +795,8 @@ jobs:
           PY
           # Ordinary protected login is only attempted after two visible QMP
           # samples, successful greeter marker and existing password-field check.
+          grep -F STOCK_QA_DIAGNOSTIC_SERIAL_ISOLATED "$work/serial.log"
+          grep -F STOCK_ROOTFS_PREFLIGHT_PASS "$work/serial.log"
           grep -F STOCK_VT_SERIAL_CONSOLE_PASS "$work/serial.log"
           grep -F STOCK_COMPARISON_PLYMOUTH_INACTIVE_BEFORE_SDDM "$work/serial.log"
           grep -F STOCK_COMPARISON_PLYMOUTH_INACTIVE_DURING_SDDM "$work/serial.log"
