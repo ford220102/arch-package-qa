@@ -1,0 +1,174 @@
+name: Systemd 263 BPF runtime QA (reuse signed artifact)
+on:
+  workflow_dispatch:
+  push:
+    branches: ['qa/systemd263-bpf-20261226']
+    paths: ['.github/workflows/systemd263-bpf-runtime.yml']
+permissions:
+  actions: read
+concurrency:
+  group: systemd263-bpf-runtime
+  cancel-in-progress: false
+env:
+  ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+jobs:
+  enforcement:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: [linux, linux-lts]
+    steps:
+      - name: Download exact signed QA artifact from successful package job
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -m 755 "$RUNNER_TEMP/systemd-qa-packages"
+          gh api /repos/ford220102/arch-package-qa/actions/artifacts/17897141316/zip > "$RUNNER_TEMP/systemd-qa-artifact.zip"
+          printf '%s  %s\n' af1869eef292d90e6fdfe5cec0a219047e92f739221aec00aad6882b448d5477 "$RUNNER_TEMP/systemd-qa-artifact.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/systemd-qa-artifact.zip" -d "$RUNNER_TEMP/systemd-qa-packages"
+          (cd "$RUNNER_TEMP/systemd-qa-packages"; sha256sum -c SHA256SUMS)
+      - name: Boot stock and candidate in separate disposable virtual disks
+        env:
+          KERNEL_PACKAGE: ${{ matrix.kernel }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 e2fsprogs
+          work="$(mktemp -d "$RUNNER_TEMP/systemd-bpf-guest.XXXXXX")"
+          artifacts="$RUNNER_TEMP/systemd-qa-packages"
+          (cd "$artifacts"; sha256sum -c SHA256SUMS)
+          docker pull --platform linux/amd64 "$ARCH_IMAGE"
+          name="systemd-bpf-qa-$GITHUB_RUN_ID-$KERNEL_PACKAGE"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" --mount "type=bind,src=$artifacts,dst=/qa-input,readonly" "$ARCH_IMAGE" sleep infinity
+          docker exec -i -e KERNEL_PACKAGE="$KERNEL_PACKAGE" "$name" bash -se <<'GUEST'
+          set -euo pipefail
+          pacman-conf SigLevel | grep Required
+          pacman -Syu --noconfirm --needed archlinux-keyring
+          pacman -Syu --noconfirm --needed base "$KERNEL_PACKAGE" mkinitcpio systemd systemd-sysvcompat bpf
+          test "$(pacman -Q systemd)" = 'systemd 263-1'
+          pacman -Q "$KERNEL_PACKAGE"
+          # Fill the normal first-boot settings of this disposable guest image.
+          # The previous baseline boots stopped at the interactive timezone prompt.
+          # No disabling of the firstboot service, lockdown, PAM or auth.
+          printf 'LANG=C.UTF-8\n' > /etc/locale.conf
+          printf 'systemd-bpf-qa\n' > /etc/hostname
+          ln -sfn /usr/share/zoneinfo/UTC /etc/localtime
+          systemd-id128 new > /etc/machine-id
+          grep -Ex '[0-9a-f]{32}' /etc/machine-id >/dev/null
+          test -e /etc/localtime
+          grep -Fxq LANG=C.UTF-8 /etc/locale.conf
+          passwd -l root
+          echo GUEST_FIRSTBOOT_INITIALIZED
+          install -d /usr/local/libexec /var/lib/systemd-qa /etc/systemd/system/multi-user.target.wants /boot
+          cat >/usr/local/libexec/bpf-qa <<'PROBE'
+          #!/usr/bin/bash
+          set -euo pipefail
+          export LC_ALL=C
+          trap 'rc=$?; echo "BPF_QA_FINISH_RC=$rc"; systemctl --no-block poweroff' EXIT
+          pacman -Q systemd
+          uname -r
+          cat /sys/kernel/security/lockdown
+          grep -q '\[confidentiality\]' /sys/kernel/security/lockdown
+          cat /sys/kernel/security/lsm
+          grep -Eq '(^|,)bpf(,|$)' /sys/kernel/security/lsm
+          test "$(findmnt -no FSTYPE -T /var/lib/systemd-qa)" = ext4
+          test "$(findmnt -no FSTYPE -T /run)" = tmpfs
+          printf 'allowed-data\n' >/var/lib/systemd-qa/ext4-file
+          printf 'denied-data\n' >/run/qa-tmpfs-file
+          systemd-run --quiet --wait --collect --unit=bpf-qa-synthetic --property=RestrictFileSystems=ext4 /usr/bin/bash -c '
+            cat /var/lib/systemd-qa/ext4-file >/var/lib/systemd-qa/allowed.out 2>/var/lib/systemd-qa/errors; a=$?
+            cat /run/qa-tmpfs-file >/var/lib/systemd-qa/denied.out 2>>/var/lib/systemd-qa/errors; b=$?
+            printf "EXT4_RC=%s\nTMPFS_RC=%s\n" "$a" "$b" >/var/lib/systemd-qa/results
+          '
+          cat /var/lib/systemd-qa/results
+          cat /var/lib/systemd-qa/errors
+          journalctl -b --no-pager -t systemd --grep='bpf-restrict-fs:' || true
+          version="$(pacman -Q systemd)"
+          if [[ "$version" = 'systemd 263-1.1' ]]; then
+            grep -Fx 'EXT4_RC=0' /var/lib/systemd-qa/results
+            grep -Eq '^TMPFS_RC=[1-9][0-9]*$' /var/lib/systemd-qa/results
+            grep -Ei 'Operation not permitted|Permission denied' /var/lib/systemd-qa/errors
+            grep -Fx allowed-data /var/lib/systemd-qa/allowed.out
+            test ! -s /var/lib/systemd-qa/denied.out
+            echo BPF_ENFORCEMENT_CANDIDATE_PASS
+          elif [[ "$version" = 'systemd 263-1' ]]; then
+            echo BPF_ENFORCEMENT_BASELINE_OBSERVED
+          else
+            exit 1
+          fi
+          PROBE
+          chmod 755 /usr/local/libexec/bpf-qa
+          cat >/etc/systemd/system/bpf-qa.service <<'UNIT'
+          [Unit]
+          Description=Local synthetic filesystem restriction QA
+          After=local-fs.target
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/libexec/bpf-qa
+          StandardOutput=journal+console
+          StandardError=journal+console
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          ln -sf ../bpf-qa.service /etc/systemd/system/multi-user.target.wants/bpf-qa.service
+          ln -sf /usr/lib/systemd/system/multi-user.target /etc/systemd/system/default.target
+          cat >/tmp/mkinitcpio-qa.conf <<'CONF'
+          MODULES=(virtio_pci virtio_blk ext4)
+          BINARIES=()
+          FILES=()
+          HOOKS=(base systemd modconf block filesystems fsck)
+          COMPRESSION=zstd
+          CONF
+          k="$(find /usr/lib/modules -mindepth 1 -maxdepth 1 -type d -printf '%f\n')"
+          test "$(printf '%s\n' "$k" | wc -l)" = 1
+          cp "/usr/lib/modules/$k/vmlinuz" /boot/qa-vmlinuz
+          mkinitcpio -c /tmp/mkinitcpio-qa.conf -k "$k" -g /boot/initramfs-qa.img
+          GUEST
+          boot_case() {
+            local variant="$1"
+            local root="$work/root-$variant" img="$work/$variant.ext4" log="$work/$variant.log"
+            mkdir "$root"
+            docker export "$name" | sudo tar -x --numeric-owner --same-owner -C "$root"
+            sudo cp "$root/boot/qa-vmlinuz" "$work/$variant-vmlinuz"
+            sudo cp "$root/boot/initramfs-qa.img" "$work/$variant-initrd"
+            sudo chmod a+r "$work/$variant-vmlinuz" "$work/$variant-initrd"
+            truncate -s 5G "$img"
+            sudo mkfs.ext4 -q -F -d "$root" "$img"
+            sudo rm -rf -- "$root"
+            sudo chown "$(id -u):$(id -g)" "$img"
+            # Disposable guest only: direct Linux boot for BPF, not a UEFI/Secure Boot claim.
+            # Confidentiality lockdown is still required by the guest assertion.
+            timeout 240 qemu-system-x86_64 -accel tcg,thread=multi -machine q35 -m 2048 -smp 2 \
+              -nodefaults -display none -serial stdio -monitor none -nic none -no-reboot \
+              -kernel "$work/$variant-vmlinuz" -initrd "$work/$variant-initrd" \
+              -drive "file=$img,if=virtio,format=raw" \
+              -append 'root=/dev/vda rw console=ttyS0 systemd.log_target=console systemd.default_standard_output=journal+console lockdown=confidentiality lsm=landlock,lockdown,yama,apparmor,bpf' \
+              2>&1 | tee "$log"
+            grep -Fx BPF_QA_FINISH_RC=0 "$log" || grep -F 'BPF_QA_FINISH_RC=0' "$log"
+          }
+          boot_case baseline
+          grep -F BPF_ENFORCEMENT_BASELINE_OBSERVED "$work/baseline.log"
+          docker exec -i "$name" bash -se <<'CANDIDATE'
+          set -euo pipefail
+          cd /qa-input
+          sha256sum -c SHA256SUMS
+          fpr="$(cat QA-SIGNER.txt)"
+          [[ "$fpr" =~ ^[0-9A-Fa-f]{40}$ ]]
+          pacman-key --add qa-public.asc
+          pacman-key --lsign-key "$fpr"
+          for p in systemd-263-1.1-x86_64.pkg.tar.zst systemd-libs-263-1.1-x86_64.pkg.tar.zst systemd-sysvcompat-263-1.1-x86_64.pkg.tar.zst; do
+            pacman-key --verify "$p.sig" "$p"
+          done
+          pacman -U --noconfirm systemd-263-1.1-x86_64.pkg.tar.zst systemd-libs-263-1.1-x86_64.pkg.tar.zst systemd-sysvcompat-263-1.1-x86_64.pkg.tar.zst
+          test "$(pacman -Q systemd)" = 'systemd 263-1.1'
+          test "$(pacman -Q systemd-libs)" = 'systemd-libs 263-1.1'
+          k="$(find /usr/lib/modules -mindepth 1 -maxdepth 1 -type d -printf '%f\n')"
+          mkinitcpio -c /tmp/mkinitcpio-qa.conf -k "$k" -g /boot/initramfs-qa.img
+          CANDIDATE
+          boot_case candidate
+          grep -F BPF_ENFORCEMENT_CANDIDATE_PASS "$work/candidate.log"
+          echo "SYSTEMD_BPF_RUNTIME_PASS $KERNEL_PACKAGE; UEFI/Secure Boot/TPM2 and physical host NOT TESTED"
