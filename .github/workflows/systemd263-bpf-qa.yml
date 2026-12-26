@@ -1,0 +1,264 @@
+name: Systemd 263 BPF RestrictFileSystems QA
+on:
+  workflow_dispatch:
+  push:
+    branches: ['qa/systemd263-bpf-20261226']
+    paths: ['.github/workflows/systemd263-bpf-qa.yml']
+permissions: {}
+concurrency:
+  group: systemd263-bpf-qa
+  cancel-in-progress: false
+env:
+  ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Verify resource capacity
+        run: |
+          set -euo pipefail
+          free -h
+          df -h "$RUNNER_TEMP"
+          test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 8388608
+          test "$(df -Pk "$RUNNER_TEMP" | awk 'END{print $4}')" -ge 11534336
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+      - name: Verify official Arch OCI image
+        run: |
+          set -euo pipefail
+          cosign verify "$ARCH_IMAGE" \
+            --certificate-identity-regexp '^https://gitlab\.archlinux\.org/archlinux/archlinux-docker//\.gitlab-ci\.yml@refs/tags/v20261220\.0\.641360$' \
+            --certificate-oidc-issuer https://gitlab.archlinux.org
+          docker pull --platform linux/amd64 "$ARCH_IMAGE"
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{.Architecture}}')" = amd64
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = d9f7a01562208910488140c54ffe402c3e7a231e
+      - name: Build signed-source Arch package and run upstream test suite
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/systemd-qa-packages"
+          mkdir -m 755 "$out"
+          docker run --rm --cpus=3 --memory=8g --memory-swap=8g \
+            --mount "type=bind,src=$out,dst=/out" -i "$ARCH_IMAGE" bash -se <<'BUILD'
+          set -euo pipefail
+          export LC_ALL=C.UTF-8
+          pacman-conf SigLevel | tee /tmp/signature-policy.txt
+          grep -q Required /tmp/signature-policy.txt
+          ! grep -Eq 'Never|TrustAll' /tmp/signature-policy.txt
+          if ! pacman-conf --repo-list | grep -Fxq multilib; then
+            sed -i '/^#\[multilib\]$/,+1 s/^#//' /etc/pacman.conf
+          fi
+          pacman-conf --repo-list | grep -Fx multilib
+          pacman -Syu --noconfirm --needed archlinux-keyring
+          pacman -Syu --noconfirm --needed base-devel acl apparmor cryptsetup docbook-xsl gperf lz4 xz pam libelf intltool iptables kmod libarchive libidn2 libgcrypt libmicrohttpd libxcrypt libxslt util-linux linux-api-headers python-jinja python-lxml quota-tools shadow git meson libseccomp pcre2 audit kexec-tools libxkbcommon bash-completion p11-kit systemd libfido2 tpm2-tss rsync bpf libbpf clang llvm curl gnutls python-pyelftools libpwquality qrencode python-pefile linux-headers rust rust-bindgen lib32-gcc-libs
+          test "$(pacman -Q systemd)" = 'systemd 263-1'
+          pacman -Q > /out/build-environment.txt
+          useradd -m -s /bin/bash builder
+          chown builder:builder /out
+          runuser -u builder -- env HOME=/home/builder PKGDEST=/out MAKEFLAGS=-j2 MESON_NUM_PROCESSES=2 bash -se <<'BUILDER'
+          set -euo pipefail
+          umask 022
+          cd "$HOME"
+          git clone --depth 1 --branch 263-1 https://gitlab.archlinux.org/archlinux/packaging/packages/systemd.git recipe
+          cd recipe
+          test "$(git rev-parse HEAD)" = 0f596a036bd7a80d611168cc7dd65f9d6f59f793
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib
+          name='0002-RestrictFileSystems-direct-core-read.patch'
+          rows=['--- a/src/bpf/restrict-fs.bpf.c','+++ b/src/bpf/restrict-fs.bpf.c','@@ -48,7 +48,7 @@','         if (ret != 0)','                 return ret;',' ','-        BPF_CORE_READ_INTO(&raw_magic_number, file, f_inode, i_sb, s_magic);','+        raw_magic_number = file->f_inode->i_sb->s_magic;','         /* super_block.s_magic is unsigned long, but magic_map keys are','          * uint32_t. Using s_magic as-is would fail on big-endian systems,','          * which have 64-bit unsigned long. So cast it. */']
+          patch=Path(name)
+          patch.write_text('\n'.join(rows)+'\n')
+          assert hashlib.sha256(patch.read_bytes()).hexdigest()=='8993183f5b46432889daebffe93f07b61b9c133a35bc025494d4f2df9261a60d'
+          p=Path('PKGBUILD'); s=p.read_text()
+          a='pkgrel=1\n'; b="        '36-systemd-modules-load.hook')"; c="a1f698d35f81661b22c7acec6da34422b852e29dbc731b296a0884ffb6fcb0')"; d='  patch -Np1 -i ../0001-Use-Arch-Linux-device-access-groups.patch\n'
+          for x in (a,b,c,d): assert s.count(x)==1
+          digest=hashlib.sha512(patch.read_bytes()).hexdigest()
+          s=s.replace(a,'pkgrel=1.1\n').replace(b,"        '36-systemd-modules-load.hook'\n        '"+name+"')").replace(c,c[:-1]+"\n            '"+digest+"')").replace(d,d+"  # Local QA candidate: preserve BTF CO-RE without helper 113.\n  patch --fuzz=0 -Np1 -i ../"+name+"\n")
+          p.write_text(s)
+          assert hashlib.sha256(p.read_bytes()).hexdigest()=='43bd2f6c1857bee3c5a147c34f4b5402b078a64d32b908c36786b02d03502156'
+          PY
+          bash -n PKGBUILD
+          makepkg --printsrcinfo > /out/candidate.SRCINFO
+          echo 'd7715d4ac0e0ec6403b8c5b68fe1b0578cbf038b49b94d175513bd4a5acd1dae  /out/candidate.SRCINFO' | sha256sum -c -
+          mkdir -m 700 "$HOME/.gnupg"
+          for key in 63CDA1E5D3FC22B998D20DD6327F26951A015CC4 A9EA9081724FFAE0484C35A1A81CEA22BC8C7E2E 9A774DB5DB996C154EBBFBFDA0099A18E29326E1 5C251B5FC54EB2F80F407AAAC54CA336CFEB557E; do
+            timeout 30 gpg --batch --keyserver hkps://keyserver.ubuntu.com --recv-keys "$key" || echo "Key fetch unavailable: $key; source verification still mandatory"
+          done
+          # Original PKGBUILD signed upstream tag and checksum checks are mandatory.
+          # The original check() function is retained, no skip/check bypass.
+          makepkg --noconfirm --cleanbuild --log
+          # Only temporary QA signing key, never exported as private material.
+          gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key 'Systemd QA ephemeral signing' ed25519 sign 1d
+          fpr="$(gpg --batch --with-colons --list-secret-keys 'Systemd QA ephemeral signing' | awk -F: '$1=="fpr"{print $10;exit}')"
+          test -n "$fpr"
+          printf '%s\n' "$fpr" >/out/QA-SIGNER.txt
+          gpg --batch --armor --export "$fpr" >/out/qa-public.asc
+          for p in /out/systemd-263-1.1-x86_64.pkg.tar.zst /out/systemd-libs-263-1.1-x86_64.pkg.tar.zst /out/systemd-sysvcompat-263-1.1-x86_64.pkg.tar.zst; do
+            test -s "$p"
+            gpg --batch --pinentry-mode loopback --passphrase '' --local-user "$fpr" --detach-sign "$p"
+            gpg --batch --verify "$p.sig" "$p"
+          done
+          cd /out
+          sha256sum systemd-263-1.1-x86_64.pkg.tar.zst{,.sig} systemd-libs-263-1.1-x86_64.pkg.tar.zst{,.sig} systemd-sysvcompat-263-1.1-x86_64.pkg.tar.zst{,.sig} QA-SIGNER.txt qa-public.asc > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          echo SYSTEMD_QA_PACKAGE_BUILD_AND_CHECK_PASS
+          BUILDER
+          BUILD
+      - name: Upload signed QA packages only
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: systemd263-bpf-local-qa
+          path: |
+            ${{ runner.temp }}/systemd-qa-packages/systemd-263-1.1-x86_64.pkg.tar.zst*
+            ${{ runner.temp }}/systemd-qa-packages/systemd-libs-263-1.1-x86_64.pkg.tar.zst*
+            ${{ runner.temp }}/systemd-qa-packages/systemd-sysvcompat-263-1.1-x86_64.pkg.tar.zst*
+            ${{ runner.temp }}/systemd-qa-packages/QA-SIGNER.txt
+            ${{ runner.temp }}/systemd-qa-packages/qa-public.asc
+            ${{ runner.temp }}/systemd-qa-packages/SHA256SUMS
+            ${{ runner.temp }}/systemd-qa-packages/build-environment.txt
+            ${{ runner.temp }}/systemd-qa-packages/candidate.SRCINFO
+          if-no-files-found: error
+          retention-days: 1
+  enforcement:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: [linux, linux-lts]
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: systemd263-bpf-local-qa
+          path: ${{ runner.temp }}/systemd-qa-packages
+      - name: Boot stock and candidate in separate disposable virtual disks
+        env:
+          KERNEL_PACKAGE: ${{ matrix.kernel }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 e2fsprogs
+          work="$(mktemp -d "$RUNNER_TEMP/systemd-bpf-guest.XXXXXX")"
+          artifacts="$RUNNER_TEMP/systemd-qa-packages"
+          (cd "$artifacts"; sha256sum -c SHA256SUMS)
+          docker pull --platform linux/amd64 "$ARCH_IMAGE"
+          name="systemd-bpf-qa-$GITHUB_RUN_ID-$KERNEL_PACKAGE"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" --mount "type=bind,src=$artifacts,dst=/qa-input,readonly" "$ARCH_IMAGE" sleep infinity
+          docker exec -i -e KERNEL_PACKAGE="$KERNEL_PACKAGE" "$name" bash -se <<'GUEST'
+          set -euo pipefail
+          pacman-conf SigLevel | grep Required
+          pacman -Syu --noconfirm --needed archlinux-keyring
+          pacman -Syu --noconfirm --needed base "$KERNEL_PACKAGE" mkinitcpio systemd systemd-sysvcompat bpf
+          test "$(pacman -Q systemd)" = 'systemd 263-1'
+          pacman -Q "$KERNEL_PACKAGE"
+          install -d /usr/local/libexec /var/lib/systemd-qa /etc/systemd/system/multi-user.target.wants /boot
+          cat >/usr/local/libexec/bpf-qa <<'PROBE'
+          #!/usr/bin/bash
+          set -euo pipefail
+          export LC_ALL=C
+          trap 'rc=$?; echo "BPF_QA_FINISH_RC=$rc"; systemctl --no-block poweroff' EXIT
+          pacman -Q systemd
+          uname -r
+          cat /sys/kernel/security/lockdown
+          grep -q '\[confidentiality\]' /sys/kernel/security/lockdown
+          cat /sys/kernel/security/lsm
+          grep -Eq '(^|,)bpf(,|$)' /sys/kernel/security/lsm
+          test "$(findmnt -no FSTYPE -T /var/lib/systemd-qa)" = ext4
+          test "$(findmnt -no FSTYPE -T /run)" = tmpfs
+          printf 'allowed-data\n' >/var/lib/systemd-qa/ext4-file
+          printf 'denied-data\n' >/run/qa-tmpfs-file
+          systemd-run --quiet --wait --collect --unit=bpf-qa-synthetic --property=RestrictFileSystems=ext4 /usr/bin/bash -c '
+            cat /var/lib/systemd-qa/ext4-file >/var/lib/systemd-qa/allowed.out 2>/var/lib/systemd-qa/errors; a=$?
+            cat /run/qa-tmpfs-file >/var/lib/systemd-qa/denied.out 2>>/var/lib/systemd-qa/errors; b=$?
+            printf "EXT4_RC=%s\nTMPFS_RC=%s\n" "$a" "$b" >/var/lib/systemd-qa/results
+          '
+          cat /var/lib/systemd-qa/results
+          cat /var/lib/systemd-qa/errors
+          journalctl -b --no-pager -t systemd --grep='bpf-restrict-fs:' || true
+          version="$(pacman -Q systemd)"
+          if [[ "$version" = 'systemd 263-1.1' ]]; then
+            grep -Fx 'EXT4_RC=0' /var/lib/systemd-qa/results
+            grep -Eq '^TMPFS_RC=[1-9][0-9]*$' /var/lib/systemd-qa/results
+            grep -Ei 'Operation not permitted|Permission denied' /var/lib/systemd-qa/errors
+            grep -Fx allowed-data /var/lib/systemd-qa/allowed.out
+            test ! -s /var/lib/systemd-qa/denied.out
+            echo BPF_ENFORCEMENT_CANDIDATE_PASS
+          elif [[ "$version" = 'systemd 263-1' ]]; then
+            echo BPF_ENFORCEMENT_BASELINE_OBSERVED
+          else
+            exit 1
+          fi
+          PROBE
+          chmod 755 /usr/local/libexec/bpf-qa
+          cat >/etc/systemd/system/bpf-qa.service <<'UNIT'
+          [Unit]
+          Description=Local synthetic filesystem restriction QA
+          After=local-fs.target
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/libexec/bpf-qa
+          StandardOutput=journal+console
+          StandardError=journal+console
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          ln -sf ../bpf-qa.service /etc/systemd/system/multi-user.target.wants/bpf-qa.service
+          ln -sf /usr/lib/systemd/system/multi-user.target /etc/systemd/system/default.target
+          cat >/tmp/mkinitcpio-qa.conf <<'CONF'
+          MODULES=(virtio_pci virtio_blk ext4)
+          BINARIES=()
+          FILES=()
+          HOOKS=(base systemd modconf block filesystems fsck)
+          COMPRESSION=zstd
+          CONF
+          k="$(find /usr/lib/modules -mindepth 1 -maxdepth 1 -type d -printf '%f\n')"
+          test "$(printf '%s\n' "$k" | wc -l)" = 1
+          cp "/usr/lib/modules/$k/vmlinuz" /boot/qa-vmlinuz
+          mkinitcpio -c /tmp/mkinitcpio-qa.conf -k "$k" -g /boot/initramfs-qa.img
+          GUEST
+          boot_case() {
+            local variant="$1"
+            local root="$work/root-$variant" img="$work/$variant.ext4" log="$work/$variant.log"
+            mkdir "$root"
+            docker export "$name" | sudo tar -x --numeric-owner --same-owner -C "$root"
+            sudo cp "$root/boot/qa-vmlinuz" "$work/$variant-vmlinuz"
+            sudo cp "$root/boot/initramfs-qa.img" "$work/$variant-initrd"
+            sudo chmod a+r "$work/$variant-vmlinuz" "$work/$variant-initrd"
+            truncate -s 5G "$img"
+            sudo mkfs.ext4 -q -F -d "$root" "$img"
+            sudo rm -rf -- "$root"
+            sudo chown "$(id -u):$(id -g)" "$img"
+            # Disposable guest only: direct Linux boot for BPF, not a UEFI/Secure Boot claim.
+            # Confidentiality lockdown is still required by the guest assertion.
+            timeout 240 qemu-system-x86_64 -accel tcg,thread=multi -machine q35 -m 2048 -smp 2 \
+              -nodefaults -display none -serial stdio -monitor none -nic none -no-reboot \
+              -kernel "$work/$variant-vmlinuz" -initrd "$work/$variant-initrd" \
+              -drive "file=$img,if=virtio,format=raw" \
+              -append 'root=/dev/vda rw console=ttyS0 systemd.log_target=console systemd.default_standard_output=journal+console lockdown=confidentiality lsm=landlock,lockdown,yama,apparmor,bpf' \
+              2>&1 | tee "$log"
+            grep -Fx BPF_QA_FINISH_RC=0 "$log" || grep -F 'BPF_QA_FINISH_RC=0' "$log"
+          }
+          boot_case baseline
+          grep -F BPF_ENFORCEMENT_BASELINE_OBSERVED "$work/baseline.log"
+          docker exec -i "$name" bash -se <<'CANDIDATE'
+          set -euo pipefail
+          cd /qa-input
+          sha256sum -c SHA256SUMS
+          fpr="$(cat QA-SIGNER.txt)"
+          [[ "$fpr" =~ ^[0-9A-Fa-f]{40}$ ]]
+          pacman-key --add qa-public.asc
+          pacman-key --lsign-key "$fpr"
+          for p in systemd-263-1.1-x86_64.pkg.tar.zst systemd-libs-263-1.1-x86_64.pkg.tar.zst systemd-sysvcompat-263-1.1-x86_64.pkg.tar.zst; do
+            pacman-key --verify "$p.sig" "$p"
+          done
+          pacman -U --noconfirm systemd-263-1.1-x86_64.pkg.tar.zst systemd-libs-263-1.1-x86_64.pkg.tar.zst systemd-sysvcompat-263-1.1-x86_64.pkg.tar.zst
+          test "$(pacman -Q systemd)" = 'systemd 263-1.1'
+          test "$(pacman -Q systemd-libs)" = 'systemd-libs 263-1.1'
+          k="$(find /usr/lib/modules -mindepth 1 -maxdepth 1 -type d -printf '%f\n')"
+          mkinitcpio -c /tmp/mkinitcpio-qa.conf -k "$k" -g /boot/initramfs-qa.img
+          CANDIDATE
+          boot_case candidate
+          grep -F BPF_ENFORCEMENT_CANDIDATE_PASS "$work/candidate.log"
+          echo "SYSTEMD_BPF_RUNTIME_PASS $KERNEL_PACKAGE; UEFI/Secure Boot/TPM2 and physical host NOT TESTED"
