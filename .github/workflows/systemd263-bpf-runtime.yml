@@ -75,6 +75,12 @@ jobs:
           grep -q '\[confidentiality\]' /sys/kernel/security/lockdown
           cat /sys/kernel/security/lsm
           grep -Eq '(^|,)bpf(,|$)' /sys/kernel/security/lsm
+          systemd-detect-virt --vm
+          if systemd-detect-virt --container --quiet; then
+            echo GUEST_IDENTITY_INVALID
+            exit 1
+          fi
+          echo GUEST_IS_VM_NOT_CONTAINER
           test "$(findmnt -no FSTYPE -T /var/lib/systemd-qa)" = ext4
           test "$(findmnt -no FSTYPE -T /run)" = tmpfs
           printf 'allowed-data\n' >/var/lib/systemd-qa/ext4-file
@@ -133,6 +139,12 @@ jobs:
             local root="$work/root-$variant" img="$work/$variant.ext4" log="$work/$variant.log"
             mkdir "$root"
             docker export "$name" | sudo tar -x --numeric-owner --same-owner -C "$root"
+            # Strip Docker identity markers only from this disposable rootfs
+            # export. They caused systemd to misidentify a real QEMU guest as
+            # a container and exit PID 1 on shutdown rather than power off.
+            sudo test ! -L "$root/run"
+            sudo test ! -L "$root/run/systemd"
+            sudo rm -f -- "$root/.dockerenv" "$root/run/.containerenv" "$root/run/systemd/container"
             sudo cp "$root/boot/qa-vmlinuz" "$work/$variant-vmlinuz"
             sudo cp "$root/boot/initramfs-qa.img" "$work/$variant-initrd"
             sudo chmod a+r "$work/$variant-vmlinuz" "$work/$variant-initrd"
@@ -149,6 +161,11 @@ jobs:
               -append 'root=/dev/vda rw console=ttyS0 systemd.log_target=console systemd.default_standard_output=journal+console lockdown=confidentiality lsm=landlock,lockdown,yama,apparmor,bpf' \
               2>&1 | tee "$log"
             grep -Fx BPF_QA_FINISH_RC=0 "$log" || grep -F 'BPF_QA_FINISH_RC=0' "$log"
+            grep -F GUEST_IS_VM_NOT_CONTAINER "$log"
+            if grep -Fq 'Kernel panic - not syncing' "$log"; then
+              echo GUEST_SHUTDOWN_PANIC
+              exit 1
+            fi
           }
           boot_case baseline
           grep -F BPF_ENFORCEMENT_BASELINE_OBSERVED "$work/baseline.log"
@@ -158,6 +175,11 @@ jobs:
           sha256sum -c SHA256SUMS
           fpr="$(cat QA-SIGNER.txt)"
           [[ "$fpr" =~ ^[0-9A-Fa-f]{40}$ ]]
+          # Minimal official OCI images may have public trust anchors but no
+          # local secret signing key. Initialize only the disposable container
+          # keyring before trusting the exact ephemeral QA public key.
+          pacman-key --init
+          pacman-key --populate archlinux
           pacman-key --add qa-public.asc
           pacman-key --lsign-key "$fpr"
           for p in systemd-263-1.1-x86_64.pkg.tar.zst systemd-libs-263-1.1-x86_64.pkg.tar.zst systemd-sysvcompat-263-1.1-x86_64.pkg.tar.zst; do
