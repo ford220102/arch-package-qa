@@ -1,0 +1,163 @@
+name: AUR public source package qualification (no host deployment)
+'on':
+  push:
+    branches:
+    - qa/aur-public-20261228
+    paths:
+    - .github/workflows/aur-public-qa.yml
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: aur-public-qa
+  cancel-in-progress: false
+env:
+  ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+        - protonup-qt
+        - vkbasalt
+        - bazarr-beta
+        - radarr-develop-bin
+    steps:
+    - name: Verify exact public sources, build and test in disposable Arch userspace
+      env:
+        TARGET: ${{ matrix.package }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "$TARGET" in
+          protonup-qt) packages='python-gevent-eventemitter python-inputs python-steam protonup-qt'; extra='python-pytest dbus' ;;
+          vkbasalt) packages='vkbasalt'; extra='vulkan-tools vulkan-swrast' ;;
+          bazarr-beta) packages='bazarr-beta'; extra='curl' ;;
+          radarr-develop-bin) packages='radarr-develop-bin'; extra='curl' ;;
+          *) exit 2 ;;
+        esac
+        work=$(mktemp -d "$RUNNER_TEMP/aur-public-qa.XXXXXX")
+        chmod 755 "$work"
+        name="aur-qa-$GITHUB_RUN_ID-$TARGET"
+        trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+        cat > "$work/FULL-PINS" <<'PINS'
+        9ac0463bd218afe93fd7bdfbd5e6bf287bd7fd57c3757a282087d6e91277260f  bazarr-beta/.SRCINFO
+        8d026e919f48c8b2ddc2064a40163551fbfd394c65a57bc05a9db2073d06b55f  bazarr-beta/PKGBUILD
+        5921db5ff3d3501cc8ff4a137d161b525fb91cce02369d5cc39ef6eb7b3a79fc  bazarr-beta/bazarr.service
+        73a60121fd2b7b8f5bad75ec4b0f92552fcae0e29a4b9e6aaf15f86a825a88a3  bazarr-beta/bazarr.sysusers
+        e7055260d0f3554e8b628d9560d8e12a40f720d76542048df0dfc838db88357b  bazarr-beta/bazarr.tmpfiles
+        ff4b65f15e63c66747d6ede9b9dd3d1fe3c9216e33ecfe5c6889c0a5f3e87165  bazarr-beta/imghdr.py
+        52e7d3913435f3b33597dc9ccd314ca20c449b4da22e03ae7a861f7976c33940  protonup-qt/.SRCINFO
+        717bca764281132aec26fb593e9c2c619c556bf2155f351e220a889b1e09b735  protonup-qt/PKGBUILD
+        c9a9f4b38feb938153e433aeabe353b5e8ea8c9adcbf95a849c64b3632d1f899  python-gevent-eventemitter/.SRCINFO
+        a0ba7382f1ff42c6163be194e60489a4d6b7360bbc2f15c1b7519ed3f912d938  python-gevent-eventemitter/PKGBUILD
+        b5f2fc9a9184c9cb9f0ab178e55f569c9a0529772188c353afcbbd44e3d8255f  python-inputs/.SRCINFO
+        92c69faff3038a42eb0fc4dfefe2657dea1e5cf0cea05c14d02ba04decdcc139  python-inputs/3203c9e25f1e14c4316d85d59c536b4e407f569f.patch
+        7a29179d35e7c30c97d39f71269d490097b82256c9f7856454eaa136f236406c  python-inputs/PKGBUILD
+        ee368980331b213c45a6f77192b26264d3b442f381a24d34357c60b8543b0f2b  python-steam/.SRCINFO
+        519a4e01cb77089e7b616ed27d6464bf6f2a7a949a22dd25d4282a84c0defda4  python-steam/PKGBUILD
+        91fee1a59979dd29ee9667b60bd3b20e542923b98a129e90db1cbdddc3a68827  python-steam/pkg_resources.patch
+        1274a97d2b7532907cb6cf11626ef7cf4ea9c55a71fb8d7420df690153bae6d0  radarr-develop-bin/.SRCINFO
+        7aef0625e401abf4b06e5d9ee35469bfbfab141d646a6011125d16ba321560a5  radarr-develop-bin/PKGBUILD
+        ecfb21473ea15ab5595cce0ea01533e6d4b7835bcea9789ef617ec8d5d364a6f  radarr-develop-bin/package_info
+        243ded7d0e9d59b9adf912bb4e35ba63247d85577b417b54dcd74f16f0cfbd26  radarr-develop-bin/radarr.install
+        25637c6496aa59673aada6acc6cf41025a5f12a844025ee41d8a6cc66b84b5c0  radarr-develop-bin/radarr.service
+        bb73e0c55711d7ddbf74140b3beb39cb8674ae92be8387c3dd8109bcd53faca8  radarr-develop-bin/radarr.sysusers
+        c68efcb3778cb497d7c256dc97df7413ce09f07ea341e4d2683e7fee321cbcbb  radarr-develop-bin/radarr.tmpfiles
+        24c72d62593a746abb3c0ebf48469e58377ea52636ac50513d98cdb0520227bd  vkbasalt/.SRCINFO
+        fa7b5f39efb7de609caa9578e4d67ae51acd457772e82af79ff06c4dd65ec10d  vkbasalt/PKGBUILD
+        395a40e43dff8b37a3a95f83030347d9223456ccbb78b129464ee1002338c753  vkbasalt/vkbasalt.install
+        PINS
+        for pkg in $packages; do
+          mkdir -p "$work/$pkg"
+          curl -fsSL --retry 2 --max-time 60 "https://aur.archlinux.org/cgit/aur.git/snapshot/$pkg.tar.gz" -o "$work/$pkg.snapshot"
+          while read -r sha file; do
+            [[ "$file" == "$pkg/"* ]] || continue
+            tar -xOzf "$work/$pkg.snapshot" "$file" > "$work/$file"
+            printf '%s  %s\n' "$sha" "$work/$file" | sha256sum -c -
+          done < "$work/FULL-PINS"
+          bash -n "$work/$pkg/PKGBUILD"
+        done
+        docker pull --platform linux/amd64 "$ARCH_IMAGE"
+        docker run -d --name "$name" --mount "type=bind,src=$work,dst=/qa" "$ARCH_IMAGE" sleep infinity
+        # Only the disposable container installs official signed dependencies.
+        docker exec -i -e PACKAGES="$packages" -e EXTRA="$extra" "$name" bash -se <<'PREP'
+        set -euo pipefail
+        pacman-conf SigLevel | grep -q Required
+        pacman -Syu --needed --noconfirm archlinux-keyring
+        mapfile -t all_deps < <(for p in $PACKAGES; do awk -F ' = ' '/^[[:space:]]*(depends|makedepends|checkdepends)(_x86_64)? = / {print $2}' "/qa/$p/.SRCINFO"; done | sort -u)
+        repo_deps=()
+        for dep in "${all_deps[@]}"; do
+          case "$dep" in python-gevent-eventemitter|python-inputs|python-steam) ;; *) repo_deps+=("$dep");; esac
+        done
+        pacman -Syu --needed --noconfirm base-devel git curl ${EXTRA} "${repo_deps[@]}"
+        useradd -m -s /usr/bin/bash qa
+        chown -R qa:qa /qa
+        for p in $PACKAGES; do
+          runuser -u qa -- bash -c 'cd "$1" && makepkg --verifysource --noconfirm' bash "/qa/$p"
+        done
+        PREP
+        # Do not expose GitHub tokens, host home, credentials or production data.
+        # Disable the build/runtime container network after all pinned sources are fetched.
+        docker network disconnect bridge "$name"
+        docker inspect -f '{{len .NetworkSettings.Networks}}' "$name" | grep -Fx 0
+        docker exec -i -e PACKAGES="$packages" -e TARGET="$TARGET" "$name" bash -se <<'BUILD'
+        set -euo pipefail
+        for p in $PACKAGES; do
+          runuser -u qa -- bash -c 'cd "$1" && makepkg --holdver --cleanbuild --noconfirm' bash "/qa/$p"
+          expected=$(awk -F ' = ' '/^[[:space:]]*pkgver = / {v=$2} /^[[:space:]]*pkgrel = /{r=$2} END{print v "-" r}' "/qa/$p/.SRCINFO")
+          found=0
+          for archive in /qa/"$p"/*.pkg.tar.*; do
+            [[ -f "$archive" && "$archive" != *.sig ]] || continue
+            if [[ $(pacman -Qp "$archive") == "$p $expected" ]]; then
+              sha256sum "$archive"; pacman -Qip "$archive"
+              pacman -U --noconfirm "$archive"
+              found=$((found+1))
+            fi
+          done
+          test "$found" -eq 1
+          test "$(pacman -Q "$p")" = "$p $expected"
+          echo "PACKAGE_BUILD_AND_INSTALL_PASS $p $expected (disposable runner only)"
+        done
+        # Test actual installed binaries, with synthetic application data only.
+        case "$TARGET" in
+         protonup-qt)
+           runuser -u qa -- env QT_QPA_PLATFORM=offscreen python -c 'from PySide6.QtWidgets import QApplication; import pupgui2.steamutil; app=QApplication([]); assert app.platformName()=="offscreen"'
+           runuser -u qa -- bash -c 'cd /qa/protonup-qt/src/ProtonUp-Qt && QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_steamutil.py'
+           echo 'PROTONUP_STEAM_PARSER_OFFSCREEN_PASS; real Steam account/GUI NOT TESTED' ;;
+         vkbasalt)
+           test -r /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+           runuser -u qa -- env VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json vulkaninfo --summary >/tmp/vulkan-baseline.txt
+           runuser -u qa -- env VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json VK_LOADER_DEBUG=layer ENABLE_VKBASALT=1 VK_INSTANCE_LAYERS=VK_LAYER_VKBASALT_post_processing vulkaninfo --summary 2>&1 | tee /tmp/vulkan-candidate.txt
+           grep -Ei '([Ii]nsert instance layer|[Ll]oaded layer).*([Vv][Kk]_[Ll]AYER_[Vv][Kk][Bb]ASALT|vkBasalt)' /tmp/vulkan-candidate.txt
+           echo 'VKBASALT_SOFTWARE_VULKAN_PASS; physical GPU/32-bit NOT TESTED' ;;
+         bazarr-beta|radarr-develop-bin)
+           runuser -u qa -- env TARGET="$TARGET" bash -se <<'SMOKE'
+           set -euo pipefail
+           data=$(mktemp -d /tmp/aur-smoke.XXXXXX)
+           export HOME="$data" XDG_CONFIG_HOME="$data/config" XDG_DATA_HOME="$data/data"
+           if [[ "$TARGET" == bazarr-beta ]]; then
+             python /opt/bazarr/bazarr.py --no-update --config "$data/app" >"$data/app.log" 2>&1 &
+             port=6767
+           else
+             /usr/lib/radarr/bin/Radarr -nobrowser -data="$data/app" >"$data/app.log" 2>&1 &
+             port=7878
+           fi
+           pid=$!; trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; tail -n 40 "$data/app.log"' EXIT
+           for attempt in {1..60}; do
+             kill -0 "$pid" || exit 1
+             if curl --fail -s --max-time 2 "http://127.0.0.1:$port/" >/dev/null; then
+               echo 'SYNTHETIC_HTTP_STARTUP_PASS'; exit 0
+             fi
+             sleep 2
+           done
+           exit 1
+        SMOKE
+           echo 'APPLICATION_STARTUP_PASS; existing production database, native service and rollback NOT TESTED' ;;
+        esac
+        # The exit status is not permission to deploy onto a user's machine.
+        echo 'HOST_INSTALL_NOT_PERFORMED; EXACT_HOST_ROLLBACK_NOT_TESTED; deployment_ready=false'
+        BUILD
