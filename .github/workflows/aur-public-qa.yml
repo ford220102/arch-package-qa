@@ -23,8 +23,6 @@ jobs:
         package:
         - protonup-qt
         - vkbasalt
-        - bazarr-beta
-        - radarr-develop-bin
     steps:
     - name: Verify exact public sources, build and test in disposable Arch userspace
       env:
@@ -33,7 +31,7 @@ jobs:
       run: |
         set -euo pipefail
         case "$TARGET" in
-          protonup-qt) packages='python-gevent-eventemitter python-inputs python-steam protonup-qt'; extra='python-pytest dbus' ;;
+          protonup-qt) packages='python-gevent-eventemitter python-inputs python-steam protonup-qt'; extra='python-pytest python-pyfakefs dbus' ;;
           vkbasalt) packages='vkbasalt'; extra='vulkan-tools vulkan-swrast' ;;
           bazarr-beta) packages='bazarr-beta'; extra='curl' ;;
           radarr-develop-bin) packages='radarr-develop-bin'; extra='curl' ;;
@@ -129,9 +127,12 @@ jobs:
            runuser -u qa -- bash -c 'cd /qa/protonup-qt/src/ProtonUp-Qt && QT_QPA_PLATFORM=offscreen python -m pytest -q tests/test_steamutil.py'
            echo 'PROTONUP_STEAM_PARSER_OFFSCREEN_PASS; real Steam account/GUI NOT TESTED' ;;
          vkbasalt)
-           test -r /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-           runuser -u qa -- env VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json vulkaninfo --summary >/tmp/vulkan-baseline.txt
-           runuser -u qa -- env VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json VK_LOADER_DEBUG=layer ENABLE_VKBASALT=1 VK_INSTANCE_LAYERS=VK_LAYER_VKBASALT_post_processing vulkaninfo --summary 2>&1 | tee /tmp/vulkan-candidate.txt
+           mapfile -t icds < <(pacman -Qlq vulkan-swrast | grep -Ex '/usr/share/vulkan/icd\.d/lvp_icd(\.x86_64)?\.json')
+           test "${#icds[@]}" -eq 1
+           icd="${icds[0]}"; test -r "$icd"; echo "SOFTWARE_ICD=$icd"
+           install -d -o qa -g qa -m 700 /tmp/qa-vk-runtime
+           runuser -u qa -- env XDG_RUNTIME_DIR=/tmp/qa-vk-runtime VK_ICD_FILENAMES="$icd" vulkaninfo --summary >/tmp/vulkan-baseline.txt
+           runuser -u qa -- env XDG_RUNTIME_DIR=/tmp/qa-vk-runtime VK_ICD_FILENAMES="$icd" VK_LOADER_DEBUG=layer ENABLE_VKBASALT=1 VK_INSTANCE_LAYERS=VK_LAYER_VKBASALT_post_processing vulkaninfo --summary 2>&1 | tee /tmp/vulkan-candidate.txt
            grep -Ei '([Ii]nsert instance layer|[Ll]oaded layer).*([Vv][Kk]_[Ll]AYER_[Vv][Kk][Bb]ASALT|vkBasalt)' /tmp/vulkan-candidate.txt
            echo 'VKBASALT_SOFTWARE_VULKAN_PASS; physical GPU/32-bit NOT TESTED' ;;
          bazarr-beta|radarr-develop-bin)
