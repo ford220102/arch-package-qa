@@ -1,0 +1,108 @@
+name: Python 3.14.11 isolated Arch rebuild and rollback QA
+on:
+  push:
+    branches: [python-31411-rebuild-qa-20261230]
+    paths:
+      - '.github/workflows/python-31411-rebuild-qa.yml'
+      - 'qa/python31411/**'
+permissions: {}
+concurrency:
+  group: python-31411-rebuild-qa-20261230
+  cancel-in-progress: false
+jobs:
+  rebuild-and-rollback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      ARCH_IMAGE: docker.io/archlinux/archlinux@sha256:0513d06a791d551eac3018beb9f0973ab7597c7d0af8bb9bb802e8292292586e
+    steps:
+      - name: Pinned official Cosign verifier
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: 'v3.1.5'
+          use-sudo: 'false'
+      - name: Verify the exact signed Arch image and runner capacity
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' 912502def4baf810eaf36b210a4f51e1da214f9f6d664e2a9a2154cfc67ee0d6 "$(command -v cosign)" | sha256sum --check
+          cosign verify "$ARCH_IMAGE" \
+            --certificate-identity-regexp '^https://gitlab\.archlinux\.org/archlinux/archlinux-docker//\.gitlab-ci\.yml@refs/tags/v20261220\.0\.641360$' \
+            --certificate-oidc-issuer https://gitlab.archlinux.org
+          docker pull --platform linux/amd64 "$ARCH_IMAGE"
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{.Architecture}}')" = amd64
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = 20261220.0.641360
+          test "$(docker image inspect "$ARCH_IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = d9f7a01562208910488140c54ffe402c3e7a231e
+          df -h / "$RUNNER_TEMP"; free -m; nproc
+          test "$(df -B1 --output=avail "$RUNNER_TEMP" | tail -1)" -ge 10737418240
+          test "$(awk '/MemAvailable:/{print int($2/1024)}' /proc/meminfo)" -ge 8192
+      - name: Build public source and qualify rollback in separate disposable containers
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          export GIT_TERMINAL_PROMPT=0
+          work=$(mktemp -d "$RUNNER_TEMP/python-qa.XXXXXXXX")
+          evidence="$GITHUB_WORKSPACE/python-qa-evidence"
+          mkdir -p "$evidence/build" "$evidence/runtime" "$work/input" "$work/packages"
+          build=""; runtime=""
+          cleanup() {
+            rc=$?
+            set +e
+            if [[ -n "$build" ]]; then
+              docker cp "$build:/qa/out/." "$evidence/build/" 2>/dev/null
+              docker rm -f "$build" >/dev/null
+            fi
+            if [[ -n "$runtime" ]]; then
+              docker cp "$runtime:/qa/out/." "$evidence/runtime/" 2>/dev/null
+              docker rm -f "$runtime" >/dev/null
+            fi
+            printf '%s\n' "$rc" > "$evidence/overall-exit-code"
+            (cd "$evidence"; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          git -C "$work" init -q
+          git -C "$work" -c credential.helper= fetch --depth=1 --no-tags https://github.com/ford220102/arch-package-qa.git "$GITHUB_SHA"
+          test "$(git -C "$work" rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git -C "$work" archive "$GITHUB_SHA" qa/python31411 | tar -xf - -C "$work"
+          cp -a "$work/qa/python31411/." "$work/input/"
+          (cd "$work/input" && sha256sum -c SHA256SUMS)
+          cp "$work/input/SHA256SUMS" "$evidence/source-SHA256SUMS"
+          printf '%s\n' "$GITHUB_SHA" > "$evidence/revision"
+          # No credentials, host mounts, ports, Docker socket or devices are passed.
+          common=(--platform linux/amd64 --pull=never --cpus=2 --memory=7g --pids-limit=1024 --security-opt=no-new-privileges -e LC_ALL=C.UTF-8 -e ARCH_QA_DISPOSABLE_CONTAINER=yes -i)
+          build=$(docker create "${common[@]}" "$ARCH_IMAGE" /usr/bin/bash -seuo pipefail -c 'mkdir -p /qa/input; tar -xf - -C /qa/input; exec bash /qa/input/build.sh')
+          set +e
+          tar -C "$work/input" -cf - . | docker start -ai "$build" 2>&1 | tee "$evidence/build-console.log"
+          pipe_rc=("${PIPESTATUS[@]}")
+          set -e
+          docker cp "$build:/qa/out/." "$evidence/build/"
+          test "$(docker inspect "$build" --format '{{.State.ExitCode}}')" = 0
+          test "${pipe_rc[*]}" = '0 0 0'
+          test "$(cat "$evidence/build/build-exit-code")" = 0
+          docker cp "$build:/qa/packages/." "$work/packages/"
+          (cd "$work/packages" && sha256sum -c SHA256SUMS)
+          docker rm "$build" >/dev/null
+          build=""
+          # Do not publish built packages; transfer only on this ephemeral runner to the new container.
+          runtime=$(docker create "${common[@]}" "$ARCH_IMAGE" /usr/bin/bash -seuo pipefail -c 'mkdir -p /qa; tar -xf - -C /qa; exec bash /qa/input/runtime.sh')
+          set +e
+          tar -C "$work" -cf - input packages | docker start -ai "$runtime" 2>&1 | tee "$evidence/runtime-console.log"
+          pipe_rc=("${PIPESTATUS[@]}")
+          set -e
+          docker cp "$runtime:/qa/out/." "$evidence/runtime/"
+          test "$(docker inspect "$runtime" --format '{{.State.ExitCode}}')" = 0
+          test "${pipe_rc[*]}" = '0 0 0'
+          test "$(cat "$evidence/runtime/runtime-exit-code")" = 0
+          docker rm "$runtime" >/dev/null
+          runtime=""
+          cat "$evidence/build/build-result.txt" "$evidence/runtime/runtime-result.txt"
+      - name: Retain QA evidence only (no binaries or private data)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: python-31411-rebuild-qa-evidence
+          path: python-qa-evidence/
+          if-no-files-found: warn
+          retention-days: 3
