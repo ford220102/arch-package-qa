@@ -16,12 +16,12 @@ for pkg in git gamescope bash dbus systemd util-linux pciutils python ttf-dejavu
   pacman -Qii "$pkg" | grep -Eq '^Validated By[[:space:]]*:[[:space:]]*.*Signature'
 done
 pacman -Qkk ttf-dejavu
-test -r /usr/share/fonts/TTF/DejaVuSans.ttf
+[[ -r /usr/share/fonts/TTF/DejaVuSans.ttf ]]
 pacman -Qo /usr/share/fonts/TTF/DejaVuSans.ttf
 ! command -v steam >/dev/null
 ! command -v steamosctl >/dev/null
-! test -e /usr/lib/os-session-select
-! test -e /usr/libexec/os-session-select
+! [[ -e /usr/lib/os-session-select ]]
+! [[ -e /usr/libexec/os-session-select ]]
 useradd --create-home --shell /bin/bash qabuilder
 work=/home/qabuilder/gamescope-qa
 install -d -o qabuilder -g qabuilder -m755 "$work"
@@ -33,19 +33,19 @@ build() {
   local name=$1 source=$2 commit=$3 tree=$4 count=$5 manifest=$6 version=$7
   runuser -u qabuilder -- env HOME=/home/qabuilder LC_ALL=C.UTF-8 \
     bash -seuo pipefail -s -- "$work" "$name" "$source" "$commit" "$tree" "$count" "$manifest" "$version" <<'NONROOT'
-    test "$(id -u)" != 0
+    [[ "$(id -u)" != 0 ]]
     cd "$1/$2"
     makepkg --verifysource --noconfirm
     makepkg --cleanbuild --noconfirm
-    test "$(git -C "src/$3" rev-parse HEAD)" = "$4"
-    test "$(git -C "src/$3" rev-parse HEAD^{tree})" = "$5"
-    test "$(git -C "src/$3" rev-list --count HEAD)" = "$6"
+    [[ "$(git -C "src/$3" rev-parse HEAD)" = "$4" ]]
+    [[ "$(git -C "src/$3" rev-parse HEAD^{tree})" = "$5" ]]
+    [[ "$(git -C "src/$3" rev-list --count HEAD)" = "$6" ]]
     git -C "src/$3" fsck --full
     shopt -s nullglob
     files=("$2-$8-any.pkg.tar.zst")
-    test "${#files[@]}" = 1
+    [[ "${#files[@]}" = 1 ]]
     pkg=${files[0]}
-    test -f "$pkg"
+    [[ -f "$pkg" ]]
     pacman -Qip "$pkg"
     sha256sum "$pkg"
     mkdir extract
@@ -78,7 +78,7 @@ sign_and_install() {
   install -m644 -- "$source" "$pkg"
   cmp -- "$source" "$pkg"
   gpg --homedir "$qa_keyring" --batch --local-user "$fingerprint" --detach-sign "$pkg"
-  test -s "$pkg.sig"
+  [[ -s "$pkg.sig" ]]
   status=$(gpg --homedir /etc/pacman.d/gnupg --batch --status-fd 1 --verify "$pkg.sig" "$pkg")
   printf '%s\n' "$status" | grep -Eq "^\\[GNUPG:\\] VALIDSIG $fingerprint( |$)"
   printf '%s\n' "$status" | grep -Eq '^\[GNUPG:\] TRUST_(FULLY|ULTIMATE)( |$)'
@@ -101,10 +101,10 @@ build gamescope-session-steam-git gamescope-session-steam 82c45fc112775e3fa927d5
 steam_pkg="$work/gamescope-session-steam-git/gamescope-session-steam-git-r23.82c45fc-1.2-any.pkg.tar.zst"
 sign_and_install "$steam_pkg" gamescope-session-steam-git
 [[ $(readlink /usr/share/fonts/truetype/ttf-dejavu/DejaVuSans.ttf) == /usr/share/fonts/TTF/DejaVuSans.ttf ]]
-test -r /usr/share/fonts/truetype/ttf-dejavu/DejaVuSans.ttf
+[[ -r /usr/share/fonts/truetype/ttf-dejavu/DejaVuSans.ttf ]]
 pacman -Qo /usr/share/fonts/TTF/DejaVuSans.ttf
-! test -e /usr/share/polkit-1/actions/org.chimeraos.update.policy
-! test -d /usr/bin/steamos-polkit-helpers
+! [[ -e /usr/share/polkit-1/actions/org.chimeraos.update.policy ]]
+! [[ -d /usr/bin/steamos-polkit-helpers ]]
 # Do not run any of the session, update, BIOS, GPU-routing or privilege helpers, no service activation.
 echo 'PASS: actual non-root Arch package builds, pinned trees, exact payloads, dependencies and cryptographically verified CI-only local package transactions.'
 echo 'BLOCKED: actual Steam/GPU/desktop-provider runtime; no Steam login, hardware, provider or session activation performed.'

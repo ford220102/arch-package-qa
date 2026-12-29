@@ -52,13 +52,13 @@ jobs:
           archive=https://archive.archlinux.org/packages
           for name in systemd systemd-libs systemd-sysvcompat systemd-ukify; do
             url="$archive/s/$name/$name-263-1-x86_64.pkg.tar.zst"
-            curl --fail --silent --show-error --location --head --connect-timeout 10 --max-time 25 --retry 1 "$url" >/dev/null
-            curl --fail --silent --show-error --location --head --connect-timeout 10 --max-time 25 --retry 1 "$url.sig" >/dev/null
+            curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --head --connect-timeout 10 --max-time 25 --retry 1 "$url" >/dev/null
+            curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --head --connect-timeout 10 --max-time 25 --retry 1 "$url.sig" >/dev/null
             echo "$name 263-1 archive + signature endpoints reachable; signatures NOT VERIFIED"
           done
           mkinitcpio="$archive/m/mkinitcpio/mkinitcpio-42.2-1-any.pkg.tar.zst"
-          curl --fail --silent --show-error --location --head --connect-timeout 10 --max-time 25 --retry 1 "$mkinitcpio" >/dev/null
-          curl --fail --silent --show-error --location --head --connect-timeout 10 --max-time 25 --retry 1 "$mkinitcpio.sig" >/dev/null
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --head --connect-timeout 10 --max-time 25 --retry 1 "$mkinitcpio" >/dev/null
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --head --connect-timeout 10 --max-time 25 --retry 1 "$mkinitcpio.sig" >/dev/null
           echo 'mkinitcpio 42.2-1 archive + signature endpoints reachable; signatures NOT VERIFIED'
           echo 'A reachable archive is not a verified coherent guest distribution.'
       - name: Qualification status (non-boot preflight only)
