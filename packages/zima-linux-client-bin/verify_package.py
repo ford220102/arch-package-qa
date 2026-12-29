@@ -71,7 +71,11 @@ def parse_mtree(data):
         if update_mtree_defaults(bits, defaults):
             continue
         name=mtree_unescape(bits[0]).removeprefix("./").rstrip("/")
-        values=defaults | dict(x.split("=", 1) for x in bits[1:] if "=" in x)
+        values = defaults.copy()
+        for attribute in bits[1:]:
+            if "=" in attribute:
+                key, value = attribute.split("=", 1)
+                values[key] = value
         assert name not in entries, name
         entries[name]=values
     return entries

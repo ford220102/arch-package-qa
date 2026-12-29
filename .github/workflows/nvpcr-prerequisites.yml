@@ -50,7 +50,8 @@ jobs:
         run: |
           set -euo pipefail
           head_https() {
-            curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --head --connect-timeout 10 --max-time 25 --retry 1 "$1" >/dev/null
+            local target_url="$1"
+            curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --head --connect-timeout 10 --max-time 25 --retry 1 "$target_url" >/dev/null
           }
           archive=https://archive.archlinux.org/packages
           for name in systemd systemd-libs systemd-sysvcompat systemd-ukify; do
