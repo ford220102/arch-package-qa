@@ -18,7 +18,27 @@ runuser -u qabuilder -- bash -euo pipefail -c 'cd /qa/work; export HOME=/home/qa
 runuser -u qabuilder -- bash -euo pipefail -c 'cd /qa/work; export HOME=/home/qabuilder; makepkg --verifysource' 2>&1 | tee /qa/out/verify-source.log
 runuser -u qabuilder -- bash -euo pipefail -c 'cd /qa/work; export HOME=/home/qabuilder; shopt -s extglob; source PKGBUILD; startdir=$PWD; SRCDEST=$PWD; verify' 2>&1 | tee /qa/out/sigstore-explicit.log
 # Bounded invocation includes PGO/LTO and the unchanged official check() exclusions.
+# Retain the full original suite result; diagnose a known upstream intermittent
+# test only on failure, without changing PKGBUILD or accepting a failed run.
+set +e
 runuser -u qabuilder -- bash -euo pipefail -c 'cd /qa/work; export HOME=/home/qabuilder MAKEFLAGS=-j2; timeout --signal=TERM --kill-after=60s 150m makepkg --cleanbuild --check --log' 2>&1 | tee /qa/out/makepkg.log
+qa_build_status=("${PIPESTATUS[@]}")
+set -e
+printf '%s\n' "${qa_build_status[*]}" > /qa/out/makepkg-pipeline-status
+if (( qa_build_status[0] != 0 || qa_build_status[1] != 0 )); then
+  if grep -Fq 'FAIL: test_basic_multiple_interpreters_deleted_no_reset (test.test_import.SinglephaseInitTests.test_basic_multiple_interpreters_deleted_no_reset)' /qa/out/makepkg.log && [[ -x /qa/work/src/Python-3.14.11/python && ! -L /qa/work/src/Python-3.14.11/python ]]; then
+    # CPython issue #131229. These observations cannot turn the build green.
+    for attempt in 1 2 3; do
+      set +e
+      runuser -u qabuilder -- bash -euo pipefail -c 'cd /qa/work/src/Python-3.14.11; export HOME=/home/qabuilder; export LD_LIBRARY_PATH="$PWD"; export LC_CTYPE=en_US.UTF-8; timeout --signal=TERM --kill-after=5s 45s ./python -m unittest -v test.test_import.SinglephaseInitTests.test_basic_multiple_interpreters_deleted_no_reset' > "/qa/out/test-import-diagnostic-${attempt}.log" 2>&1
+      diagnostic_rc=$?
+      set -e
+      printf '%s\n' "$diagnostic_rc" > "/qa/out/test-import-diagnostic-${attempt}.rc"
+    done
+  fi
+  if (( qa_build_status[0] != 0 )); then exit "${qa_build_status[0]}"; fi
+  exit "${qa_build_status[1]}"
+fi
 cd /qa/work
 for name in python python-tests; do
   p="$name-3.14.11-1-x86_64.pkg.tar.zst"
